@@ -1,0 +1,1005 @@
+import { useState, useEffect, type ReactElement } from 'react';
+import { PageContainer } from '#components/page-container';
+import { PageHeader } from '#components/page-header';
+import { Button } from '#components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '#components/ui/card';
+import { Input } from '#components/ui/input';
+import {
+  YulonAuthHeaderControls,
+  YulonLoginGate,
+  useYulonAuth,
+  type YulonAuthUser,
+} from '#components/YulonAuthBar';
+import {
+  PlusIcon,
+  SaveIcon,
+  SendIcon,
+  CheckCircle2Icon,
+  XCircleIcon,
+  Wand2Icon,
+  ExternalLinkIcon,
+  CopyIcon,
+  CheckIcon,
+  Trash2Icon,
+  Code2Icon,
+  EyeIcon,
+  RefreshCwIcon,
+  MonitorIcon,
+  TabletIcon,
+  BookOpenIcon,
+} from 'lucide-react';
+
+interface ArtifactRecord {
+  id: string;
+  title: string;
+  description: string;
+  business_unit: string;
+  model: string;
+  system_prompt: string;
+  ui_prompt: string;
+  html_code: string;
+  status: 'draft' | 'pending_review' | 'published' | 'rejected' | 'private_ready';
+  visibility?: 'private' | 'public';
+  kb_doc_ids?: string | string[];
+  owner_email?: string;
+  reviewer_email?: string;
+  review_note?: string;
+  daily_quota?: number;
+  daily_calls?: number;
+  expires_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface PromptAsset {
+  id: string;
+  name?: string;
+  title?: string;
+  business_unit?: string;
+  content?: string;
+  prompt_text?: string;
+}
+
+interface KbDocOption {
+  id: string;
+  title: string;
+  business_unit: string;
+  category: string;
+  chunk_count: number;
+}
+
+function parseKbIds(raw: string | string[] | undefined): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+const BUSINESS_UNITS = [
+  '裕隆集團總部',
+  '裕日車',
+  '裕融企業',
+  '格上租車',
+  '裕電俥電',
+  '三義製造',
+];
+
+const QUICK_EXAMPLES = [
+  {
+    label: '客服客訴回覆',
+    title: '客訴信件標準回覆助手',
+    systemPrompt:
+      '你是資深客服主管，請依以下規則撰寫繁體中文回覆：\n1. 先同理致歉，語氣冷靜專業。\n2. 涉及費用爭議不當場承諾退費，註明 2 個工作天內由專員核對回覆。\n3. 字數控制在 200 字以內，結尾附服務專線 0800-222-568。',
+    uiPrompt:
+      '左側提供客戶抱怨內容輸入框與語氣選擇下拉選單，右側顯示 AI 生成回覆與一鍵複製按鈕。',
+  },
+  {
+    label: '會議紀要整理',
+    title: '跨部門會議紀要與待辦萃取器',
+    systemPrompt:
+      '你是高階專案經理，請將雜亂的會議逐字稿整理成：\n1. 核心決議（條列式）。\n2. 行動項目表（負責人、交付物、截止日）。\n3. 未決風險與需主管拍板事項。',
+    uiPrompt:
+      '左側貼上會議紀錄原始文字，右側以結構化報告格式呈現整理結果並支援複製。',
+  },
+  {
+    label: '合約風險初審',
+    title: '商務合約條款風險快篩工具',
+    systemPrompt:
+      '你是法務合規顧問，請針對貼上的合約條款檢查：\n1. 違約金與賠償上限是否對我方不利。\n2. 保密義務與資料個資條款是否缺漏。\n3. 提出具體修訂建議句。',
+    uiPrompt:
+      '左側輸入合約條款與交易類型，右側分點標示風險等級與建議修訂文字。',
+  },
+];
+
+function createBlankArtifact(bu: string, ownerEmail: string, role?: string): ArtifactRecord {
+  const isMember = role === 'member';
+  return {
+    id: `artifact-${Date.now()}`,
+    title: '新建立的 AI 工具',
+    description: '',
+    business_unit: bu,
+    model: 'qwen3.8-27b',
+    system_prompt: '',
+    ui_prompt: '',
+    html_code: '',
+    status: isMember ? 'private_ready' : 'draft',
+    visibility: isMember ? 'private' : 'public',
+    kb_doc_ids: [],
+    owner_email: ownerEmail,
+    daily_quota: 50,
+    daily_calls: 0,
+  };
+}
+
+function statusLabel(status: ArtifactRecord['status'], visibility?: string): string {
+  if (visibility === 'private' || status === 'private_ready') return '個人私有';
+  if (status === 'published') return '已發佈';
+  if (status === 'pending_review') return '待審核';
+  if (status === 'rejected') return '退回修訂';
+  return '草稿';
+}
+
+export default function AiStudioPage(): ReactElement {
+  const { user: activeUser, directory, ssoMode, loading: authLoading, login, logout } = useYulonAuth();
+
+  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+  const [current, setCurrent] = useState<ArtifactRecord>(createBlankArtifact('裕隆集團總部', ''));
+  const [models, setModels] = useState<string[]>([
+    'qwen3.8-27b',
+    'qwen3.8-flash-medium',
+    'qwen3-coder-30b',
+    'qwen3.8-flash-high',
+  ]);
+  const [promptAssets, setPromptAssets] = useState<PromptAsset[]>([]);
+  const [kbDocs, setKbDocs] = useState<KbDocOption[]>([]);
+
+  const [rightTab, setRightTab] = useState<'preview' | 'code'>('preview');
+  const [viewport, setViewport] = useState<'desktop' | 'tablet'>('desktop');
+  const [previewKey, setPreviewKey] = useState<number>(0);
+
+  const [loadingList, setLoadingList] = useState<boolean>(false);
+  const [generating, setGenerating] = useState<boolean>(false);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [reviewing, setReviewing] = useState<boolean>(false);
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
+  const [feedback, setFeedback] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
+
+  const loadDataForUser = async (u: YulonAuthUser) => {
+    setLoadingList(true);
+    try {
+      const [artRes, qwenRes, promptRes, kbRes] = await Promise.all([
+        fetch('/main/api/ai-hub/artifacts', { credentials: 'include' }),
+        fetch('/main/api/ai-hub/qwen-status'),
+        fetch('/main/api/ai-hub/prompts'),
+        fetch('/main/api/kb/documents', { credentials: 'include' }),
+      ]);
+
+      if (qwenRes.ok) {
+        const qwenJson = await qwenRes.json();
+        if (Array.isArray(qwenJson.availableModels) && qwenJson.availableModels.length > 0) {
+          setModels(qwenJson.availableModels);
+        }
+      }
+
+      if (promptRes.ok) {
+        const pJson = await promptRes.json();
+        if (Array.isArray(pJson.data)) {
+          setPromptAssets(pJson.data);
+        }
+      }
+
+      if (kbRes.ok) {
+        const kbJson = await kbRes.json();
+        if (Array.isArray(kbJson.data)) {
+          setKbDocs(kbJson.data);
+        }
+      }
+
+      if (artRes.ok) {
+        const artJson = await artRes.json();
+        const list: ArtifactRecord[] = Array.isArray(artJson.data) ? artJson.data : [];
+        setArtifacts(list);
+        if (list.length > 0) {
+          setCurrent(list[0]);
+        } else {
+          setCurrent(createBlankArtifact(u.bu, u.email, u.role));
+        }
+        setPreviewKey((k) => k + 1);
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '讀取資料失敗：' + (e.message || '未知錯誤') });
+    } finally {
+      setLoadingList(false);
+    }
+  };
+
+  useEffect(() => {
+    setFeedback(null);
+    if (activeUser) {
+      void loadDataForUser(activeUser);
+    } else {
+      setArtifacts([]);
+      setKbDocs([]);
+    }
+  }, [activeUser?.email]);
+
+  const handleNewArtifact = () => {
+    if (!activeUser) return;
+    const fresh = createBlankArtifact(activeUser.bu, activeUser.email, activeUser.role);
+    setCurrent(fresh);
+    setFeedback({
+      type: 'info',
+      text:
+        activeUser.role === 'member'
+          ? '已建立「個人私有」工具草稿，免審核即可儲存並於專屬連結使用。'
+          : `已為「${activeUser.bu}」建立空白草稿，請填寫提示詞與畫面需求後生成介面。`,
+    });
+  };
+
+  const handleSelectArtifact = (item: ArtifactRecord) => {
+    setCurrent(item);
+    setPreviewKey((k) => k + 1);
+    setFeedback(null);
+  };
+
+  const handleToggleKbDoc = (docId: string) => {
+    const existing = parseKbIds(current.kb_doc_ids);
+    const next = existing.includes(docId) ? existing.filter((x) => x !== docId) : [...existing, docId];
+    setCurrent((prev) => ({ ...prev, kb_doc_ids: next }));
+  };
+
+  const handleImportPromptAsset = (assetId: string) => {
+    if (!assetId) return;
+    const found = promptAssets.find((p) => String(p.id) === assetId);
+    if (!found) return;
+    const text = found.content || found.prompt_text || '';
+    if (text) {
+      setCurrent((prev) => ({ ...prev, system_prompt: text }));
+      setFeedback({ type: 'info', text: `已從集團標準提示詞庫匯入：${found.title || found.name || found.id}` });
+    }
+  };
+
+  const handleGenerate = async () => {
+    if (!activeUser) return;
+    setGenerating(true);
+    setFeedback({ type: 'info', text: '正在呼叫模型生成工具介面，請稍候...' });
+    try {
+      const res = await fetch('/main/api/ai-hub/artifacts/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          id: current.id,
+          title: current.title,
+          business_unit: activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu,
+          model: current.model,
+          system_prompt: current.system_prompt,
+          ui_prompt: current.ui_prompt,
+          current_html: current.html_code,
+        }),
+      });
+      const json = await res.json();
+      if (json.success && json.html_code) {
+        setCurrent((prev) => ({ ...prev, html_code: json.html_code }));
+        setRightTab('preview');
+        setPreviewKey((k) => k + 1);
+        setFeedback({
+          type: json.generatedBy === 'local-template-fallback' ? 'info' : 'success',
+          text: json.notice || '已完成介面生成，請於右側直接預覽並互動測試。',
+        });
+      } else {
+        setFeedback({ type: 'error', text: json.error || '介面生成失敗' });
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '生成請求發生錯誤：' + (e.message || '網路異常') });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const saveToDb = async (record: ArtifactRecord): Promise<ArtifactRecord | null> => {
+    const payload = {
+      ...record,
+      visibility: activeUser?.role === 'member' ? 'private' : record.visibility || 'public',
+      kb_doc_ids: parseKbIds(record.kb_doc_ids),
+    };
+    const res = await fetch('/main/api/ai-hub/artifacts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(json.error || `HTTP ${res.status}`);
+    }
+    const saved: ArtifactRecord = json.data;
+    setCurrent(saved);
+    setArtifacts((prev) => {
+      const idx = prev.findIndex((a) => a.id === saved.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = saved;
+        return copy;
+      }
+      return [saved, ...prev];
+    });
+    return saved;
+  };
+
+  const handleSaveDraft = async () => {
+    setSaving(true);
+    try {
+      const saved = await saveToDb(current);
+      if (saved) {
+        setPreviewKey((k) => k + 1);
+        const kbCount = parseKbIds(saved.kb_doc_ids).length;
+        setFeedback({
+          type: 'success',
+          text:
+            saved.visibility === 'private'
+              ? `已儲存個人私有工具（已掛載 ${kbCount} 份知識庫），無須審核即可立即開啟使用。`
+              : `已儲存工具草稿（識別碼：${saved.id}，已掛載 ${kbCount} 份知識庫）。`,
+        });
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '儲存失敗：' + (e.message || '未知錯誤') });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSubmitReview = async () => {
+    setSubmitting(true);
+    try {
+      const saved = await saveToDb(current);
+      if (!saved) return;
+      const res = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(saved.id)}/submit-review`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const json = await res.json();
+      if (res.ok && json.data) {
+        const updated: ArtifactRecord = json.data;
+        setCurrent(updated);
+        setArtifacts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+        setFeedback({
+          type: 'success',
+          text: '已通過敏感詞與個資初檢，送交審核窗口核准。',
+        });
+      } else {
+        setFeedback({ type: 'error', text: json.error || '提交審核失敗' });
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '提交失敗：' + (e.message || '未知錯誤') });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReviewDecision = async (decision: 'approve' | 'reject') => {
+    setReviewing(true);
+    try {
+      const saved = await saveToDb(current);
+      if (!saved) return;
+      const res = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(saved.id)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ decision }),
+      });
+      const json = await res.json();
+      if (res.ok && json.data) {
+        const updated: ArtifactRecord = json.data;
+        setCurrent(updated);
+        setArtifacts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+        setFeedback({
+          type: decision === 'approve' ? 'success' : 'info',
+          text:
+            decision === 'approve'
+              ? `審核通過並正式發佈（90 天覆核到期日：${updated.expires_at}）。`
+              : '已退回修訂，維護人調整後可重新提交審核。',
+        });
+      } else {
+        setFeedback({ type: 'error', text: json.error || '審核操作失敗' });
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '審核異常：' + (e.message || '未知錯誤') });
+    } finally {
+      setReviewing(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    if (!activeUser) return;
+    try {
+      const res = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const nextList = artifacts.filter((a) => a.id !== id);
+        setArtifacts(nextList);
+        if (current.id === id) {
+          setCurrent(nextList[0] || createBlankArtifact(activeUser.bu, activeUser.email, activeUser.role));
+        }
+        setFeedback({ type: 'info', text: `已刪除工具：${id}` });
+      } else {
+        const j = await res.json().catch(() => ({}));
+        setFeedback({ type: 'error', text: j.error || '無權刪除' });
+      }
+    } catch (e: any) {
+      setFeedback({ type: 'error', text: '刪除失敗：' + (e.message || '未知錯誤') });
+    }
+  };
+
+  const publishedUrl = `${window.location.origin}/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`;
+  const canApprove = activeUser?.role === 'bu-reviewer' || activeUser?.role === 'group-admin';
+  const isPrivateTool = current.visibility === 'private' || current.status === 'private_ready';
+  const selectedKbIds = parseKbIds(current.kb_doc_ids);
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(publishedUrl);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      setFeedback({ type: 'error', text: '無法自動複製網址，請手動複製。' });
+    }
+  };
+
+  return (
+    <PageContainer className="max-w-none px-4 py-4 space-y-4">
+      <PageHeader
+        title="AI 工具建置中心"
+        description="結合標準提示詞、知識庫依據與自然語言描述建置互動工具，支援個人私有即用或送審上架集團市集。"
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {activeUser && (
+              <>
+                <Button variant="outline" size="sm" onClick={handleNewArtifact}>
+                  <PlusIcon className="w-4 h-4 mr-1" />
+                  新增
+                </Button>
+                {isPrivateTool ? (
+                  <>
+                    <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
+                      <SaveIcon className="w-4 h-4 mr-1" />
+                      {saving ? '儲存中...' : '儲存私有工具'}
+                    </Button>
+                    <a
+                      href={`/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center justify-center rounded-md text-xs font-medium bg-[#D5001C] hover:bg-[#B00017] h-8 px-3 text-white"
+                    >
+                      <ExternalLinkIcon className="w-3.5 h-3.5 mr-1" />
+                      開啟私有工具
+                    </a>
+                  </>
+                ) : (
+                  <>
+                    {(current.status === 'draft' || current.status === 'rejected') && (
+                      <>
+                        <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
+                          <SaveIcon className="w-4 h-4 mr-1" />
+                          {saving ? '儲存中...' : '儲存'}
+                        </Button>
+                        {activeUser.role !== 'member' && (
+                          <Button
+                            size="sm"
+                            onClick={handleSubmitReview}
+                            disabled={submitting}
+                            className="bg-[#D5001C] hover:bg-[#B00017] text-white"
+                          >
+                            <SendIcon className="w-4 h-4 mr-1" />
+                            {submitting ? '送審中...' : '提交審核'}
+                          </Button>
+                        )}
+                      </>
+                    )}
+                    {current.status === 'pending_review' && canApprove && (
+                      <>
+                        <Button variant="outline" size="sm" onClick={() => handleReviewDecision('reject')} disabled={reviewing}>
+                          <XCircleIcon className="w-4 h-4 mr-1" />
+                          退回
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => handleReviewDecision('approve')}
+                          disabled={reviewing}
+                          className="bg-[#D5001C] hover:bg-[#B00017] text-white"
+                        >
+                          <CheckCircle2Icon className="w-4 h-4 mr-1" />
+                          核准發佈
+                        </Button>
+                      </>
+                    )}
+                    {current.status === 'published' && (
+                      <>
+                        <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
+                          <SaveIcon className="w-4 h-4 mr-1" />
+                          更新儲存
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={handleCopyUrl}>
+                          {copiedUrl ? <CheckIcon className="w-4 h-4 mr-1 text-emerald-600" /> : <CopyIcon className="w-4 h-4 mr-1" />}
+                          {copiedUrl ? '已複製' : '複製連結'}
+                        </Button>
+                        <a
+                          href={`/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center justify-center rounded-md text-xs font-medium bg-[#D5001C] hover:bg-[#B00017] h-8 px-3 text-white"
+                        >
+                          <ExternalLinkIcon className="w-3.5 h-3.5 mr-1" />
+                          開啟工具
+                        </a>
+                      </>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+            <YulonAuthHeaderControls user={activeUser} onLogout={logout} />
+          </div>
+        }
+      />
+
+      {authLoading ? (
+        <div className="text-xs text-slate-500 py-8 text-center">正在驗證企業帳號狀態...</div>
+      ) : !activeUser ? (
+        <YulonLoginGate
+          pageTitle="AI 工具建置中心"
+          directory={directory}
+          ssoMode={ssoMode}
+          onLogin={login}
+        />
+      ) : (
+        <>
+
+      {feedback && (
+        <div
+          className={`text-xs px-3.5 py-2.5 rounded-lg border ${
+            feedback.type === 'error'
+              ? 'bg-rose-50 border-rose-200 text-rose-700'
+              : feedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-slate-50 border-slate-200 text-slate-700'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Saved Artifacts Selector Bar (Filtered by Row-Level Security) */}
+      <Card>
+        <CardContent className="p-3">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-semibold text-slate-700">
+              {activeUser.role === 'group-admin' ? '全集團' : activeUser.bu} 可見的 Web Artifacts（共 {artifacts.length} 個）
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadDataForUser(activeUser)}
+              className="text-xs text-slate-500 hover:text-slate-800 inline-flex items-center gap-1"
+            >
+              <RefreshCwIcon className="w-3.5 h-3.5" />
+              重新整理
+            </button>
+          </div>
+          {loadingList ? (
+            <div className="text-xs text-slate-500 py-2">載入工具清單中...</div>
+          ) : artifacts.length === 0 ? (
+            <div className="text-xs text-slate-500 py-2">
+              目前「{activeUser.bu}」尚無已儲存的工具（其他事業體工具已被資料列權限隔離）。請點擊「新增工具」開始建立。
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {artifacts.map((item) => {
+                const active = item.id === current.id;
+                const dotClass =
+                  item.status === 'published'
+                    ? 'bg-emerald-500'
+                    : item.status === 'pending_review'
+                      ? 'bg-sky-500'
+                      : item.status === 'rejected'
+                        ? 'bg-rose-500'
+                        : 'bg-amber-400';
+                return (
+                  <div
+                    key={item.id}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                    onClick={() => handleSelectArtifact(item)}
+                  >
+                    <span className={`w-2 h-2 rounded-full ${dotClass}`} />
+                    <span className="font-medium">{item.title}</span>
+                    <span className={`text-[11px] ${active ? 'text-slate-300' : 'text-slate-400'}`}>
+                      {item.business_unit} · {statusLabel(item.status, item.visibility)}
+                    </span>
+                    <button
+                      type="button"
+                      title="刪除"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDelete(item.id);
+                      }}
+                      className={`ml-1 p-0.5 rounded hover:bg-rose-500 hover:text-white ${
+                        active ? 'text-slate-300' : 'text-slate-400'
+                      }`}
+                    >
+                      <Trash2Icon className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Main Split-Pane Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="lg:col-span-5 space-y-4">
+          <Card>
+            <CardHeader className="py-3 px-4 border-b border-slate-100">
+              <CardTitle className="text-sm font-bold text-slate-900">
+                步驟 1：基本資訊、配額與模型設定
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">工具名稱</label>
+                  <Input
+                    value={current.title}
+                    onChange={(e) => setCurrent({ ...current, title: e.target.value })}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">網址識別碼</label>
+                  <Input
+                    value={current.id}
+                    onChange={(e) => setCurrent({ ...current, id: e.target.value })}
+                    className="h-8 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">所屬事業體</label>
+                  <select
+                    value={activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu}
+                    disabled={activeUser.role !== 'group-admin'}
+                    onChange={(e) => setCurrent({ ...current, business_unit: e.target.value })}
+                    className="w-full h-8 text-xs border border-slate-200 rounded-md px-2 bg-white disabled:bg-slate-100"
+                  >
+                    {BUSINESS_UNITS.map((bu) => (
+                      <option key={bu} value={bu}>
+                        {bu}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">綁定模型</label>
+                  <select
+                    value={current.model}
+                    onChange={(e) => setCurrent({ ...current, model: e.target.value })}
+                    className="w-full h-8 text-xs font-mono border border-slate-200 rounded-md px-2 bg-white"
+                  >
+                    {models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">每日呼叫上限</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={current.daily_quota ?? 50}
+                    onChange={(e) => setCurrent({ ...current, daily_quota: Number(e.target.value || 50) })}
+                    className="h-8 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">可見範圍與發佈模式</label>
+                  <select
+                    value={activeUser.role === 'member' ? 'private' : (current.visibility || 'public')}
+                    disabled={activeUser.role === 'member'}
+                    onChange={(e) => {
+                      const nextVis = e.target.value === 'private' ? 'private' : 'public';
+                      setCurrent({
+                        ...current,
+                        visibility: nextVis,
+                        status: nextVis === 'private' ? 'private_ready' : (current.status === 'private_ready' ? 'draft' : current.status),
+                      });
+                    }}
+                    className="w-full h-8 text-xs border border-slate-200 rounded-md px-2 bg-white disabled:bg-slate-100"
+                  >
+                    <option value="private">個人私有（免審核，僅建立者本人可用）</option>
+                    <option value="public">公開發佈（須經審核上架至應用市集）</option>
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <div className="w-full text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-1.5">
+                    {activeUser.role === 'member'
+                      ? '一般同仁帳號自動鎖定為「個人私有」，不影響集團市集。'
+                      : isPrivateTool
+                        ? '私有工具儲存後即可透過專屬連結使用。'
+                        : '公開工具需經主管核准後方可上架市集。'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2 flex flex-wrap justify-between gap-2">
+                <span>維護人：{current.owner_email || activeUser.email}</span>
+                <span>今日用量：{current.daily_calls ?? 0} / {current.daily_quota ?? 50}</span>
+                <span>90 天覆核日：{isPrivateTool ? '私有免覆核' : (current.expires_at || '尚未發佈')}</span>
+              </div>
+              {current.review_note && (
+                <div className="text-[11px] text-slate-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-1.5">
+                  審核備註：{current.review_note}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
+              <CardTitle className="text-sm font-bold text-slate-900">
+                步驟 2：系統提示詞與掛載知識庫
+              </CardTitle>
+              <div className="inline-flex items-center gap-1.5">
+                <BookOpenIcon className="w-3.5 h-3.5 text-slate-500" />
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    handleImportPromptAsset(e.target.value);
+                    e.target.value = '';
+                  }}
+                  className="h-7 text-[11px] border border-slate-200 rounded px-2 bg-slate-50 text-slate-700"
+                >
+                  <option value="">從集團標準提示詞庫匯入...</option>
+                  {promptAssets.map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {p.title || p.name || p.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </CardHeader>
+            <CardContent className="p-4 space-y-3">
+              <textarea
+                rows={5}
+                spellCheck={false}
+                value={current.system_prompt}
+                onChange={(e) => setCurrent({ ...current, system_prompt: e.target.value })}
+                placeholder="貼上部門 SOP、回答紅線或業務規則（禁止填入身分證字號、卡號或 API 金鑰）..."
+                className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
+              />
+
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-700">
+                    掛載 RAG 知識庫依據（已選 {selectedKbIds.length} 份）
+                  </span>
+                  <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
+                    管理知識庫
+                  </a>
+                </div>
+                {kbDocs.length === 0 ? (
+                  <div className="text-[11px] text-slate-500">目前權限範圍內尚無可掛載的知識文件。</div>
+                ) : (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    {kbDocs.map((doc) => {
+                      const checked = selectedKbIds.includes(doc.id);
+                      return (
+                        <label
+                          key={doc.id}
+                          className={`flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${
+                            checked ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleKbDoc(doc.id)}
+                              className="accent-[#D5001C]"
+                            />
+                            <span className="truncate font-medium">{doc.title}</span>
+                          </div>
+                          <span className={`text-[10px] shrink-0 ${checked ? 'text-slate-300' : 'text-slate-500'}`}>
+                            {doc.business_unit} · {doc.chunk_count} 段
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="py-3 px-4 border-b border-slate-100">
+              <CardTitle className="text-sm font-bold text-slate-900">
+                步驟 3：自然語言畫面需求
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 mr-1">快速套用範例：</span>
+                {QUICK_EXAMPLES.map((ex) => (
+                  <button
+                    key={ex.label}
+                    type="button"
+                    onClick={() =>
+                      setCurrent((prev) => ({
+                        ...prev,
+                        title: ex.title,
+                        system_prompt: ex.systemPrompt,
+                        ui_prompt: ex.uiPrompt,
+                      }))
+                    }
+                    className="text-[11px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700"
+                  >
+                    {ex.label}
+                  </button>
+                ))}
+              </div>
+
+              <textarea
+                rows={4}
+                spellCheck={false}
+                value={current.ui_prompt}
+                onChange={(e) => setCurrent({ ...current, ui_prompt: e.target.value })}
+                placeholder="描述介面排版與欄位需求..."
+                className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
+              />
+
+              <Button
+                type="button"
+                onClick={handleGenerate}
+                disabled={generating}
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white text-xs"
+              >
+                <Wand2Icon className="w-4 h-4 mr-1.5" />
+                {generating ? '正在生成 HTML Canvas...' : '以自然語言生成 / 更新介面'}
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Right Pane: Sandboxed Canvas Preview */}
+        <div className="lg:col-span-7">
+          <Card className="overflow-hidden">
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRightTab('preview')}
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md ${
+                    rightTab === 'preview'
+                      ? 'bg-white text-slate-900 shadow-sm border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <EyeIcon className="w-3.5 h-3.5" />
+                  介面預覽
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightTab('code')}
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md ${
+                    rightTab === 'code'
+                      ? 'bg-white text-slate-900 shadow-sm border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Code2Icon className="w-3.5 h-3.5" />
+                  進階程式碼
+                </button>
+                <Badge variant={current.status === 'published' ? 'default' : 'secondary'} className="text-[11px]">
+                  {statusLabel(current.status)}
+                </Badge>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {rightTab === 'preview' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setViewport('desktop')}
+                      className={`p-1.5 rounded border text-xs ${
+                        viewport === 'desktop'
+                          ? 'bg-white border-slate-300 text-slate-900'
+                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      }`}
+                      title="桌面寬度"
+                    >
+                      <MonitorIcon className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewport('tablet')}
+                      className={`p-1.5 rounded border text-xs ${
+                        viewport === 'tablet'
+                          ? 'bg-white border-slate-300 text-slate-900'
+                          : 'border-transparent text-slate-500 hover:text-slate-800'
+                      }`}
+                      title="平板寬度"
+                    >
+                      <TabletIcon className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewKey((k) => k + 1)}
+                      className="p-1.5 rounded border border-slate-200 bg-white text-slate-600 hover:text-slate-900"
+                      title="重新載入預覽"
+                    >
+                      <RefreshCwIcon className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-slate-200/70 min-h-[680px] flex justify-center p-3">
+              {rightTab === 'preview' ? (
+                current.html_code ? (
+                  <iframe
+                    key={previewKey}
+                    title={current.title}
+                    srcDoc={current.html_code}
+                    sandbox="allow-scripts allow-forms"
+                    className={`bg-white rounded-lg shadow-sm border border-slate-300 h-[660px] transition-all ${
+                      viewport === 'desktop' ? 'w-full' : 'w-[768px] max-w-full'
+                    }`}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-center p-8 text-slate-500 space-y-2">
+                    <p className="text-sm font-semibold text-slate-700">尚未生成 Canvas 畫面</p>
+                    <p className="text-xs max-w-sm">
+                      請在左側填寫提示詞與畫面需求，再點擊「生成工具介面」即可於此即時預覽。
+                    </p>
+                  </div>
+                )
+              ) : (
+                <textarea
+                  spellCheck={false}
+                  value={current.html_code}
+                  onChange={(e) => setCurrent({ ...current, html_code: e.target.value })}
+                  className="w-full h-[660px] font-mono text-xs bg-slate-950 text-slate-100 rounded-lg p-4 border border-slate-800 focus:outline-none"
+                />
+              )}
+            </div>
+          </Card>
+        </div>
+      </div>
+      </>
+      )}
+    </PageContainer>
+  );
+}

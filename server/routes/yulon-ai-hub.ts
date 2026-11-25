@@ -1,0 +1,2854 @@
+import { defineApiRoutes, type AppApiRouteContribution } from '@nocobase/app-server/router';
+import type { Application } from '@nocobase/app-server/application';
+import { Hono } from 'hono';
+import { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  ensureUsersTable,
+  getSsoStatus,
+  resolveAuthUser,
+  ROLE_LABELS,
+  SEED_ACCOUNTS,
+  signSessionToken,
+  verifyPassword,
+  type AuthUser,
+} from '../auth/yulon-auth';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dbPath = path.resolve(__dirname, '../../storage/database.sqlite');
+const envFilePath = path.resolve(__dirname, '../../.env');
+const parseDocScriptPath = path.resolve(__dirname, '../../scripts/parse_document.py');
+
+function getQwenApiKey(): string {
+  if (process.env.QWEN_API_KEY && process.env.QWEN_API_KEY.trim()) {
+    return process.env.QWEN_API_KEY.trim();
+  }
+  try {
+    if (fs.existsSync(envFilePath)) {
+      const content = fs.readFileSync(envFilePath, 'utf8');
+      const match = content.match(/^\s*QWEN_API_KEY\s*=\s*(.+)\s*$/m);
+      if (match && match[1]) {
+        return match[1].trim().replace(/^['"]|['"]$/g, '');
+      }
+    }
+  } catch {
+    // ignore read error
+  }
+  return '';
+}
+
+function getQwenHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const apiKey = getQwenApiKey();
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+function getDb() {
+  return new DatabaseSync(dbPath);
+}
+
+function buildStarterArtifactHtml(params: {
+  id: string;
+  title: string;
+  businessUnit: string;
+  model: string;
+  systemPrompt: string;
+  uiPrompt: string;
+}): string {
+  const safeTitle = params.title.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const safeBu = params.businessUnit.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const safeUiPrompt = params.uiPrompt.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const escapedId = JSON.stringify(params.id);
+  const escapedModel = JSON.stringify(params.model);
+  const escapedSystemPrompt = JSON.stringify(params.systemPrompt);
+
+  return `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-100 text-slate-800 min-h-screen p-4 md:p-6" spellcheck="false" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-5xl mx-auto space-y-4">
+    <header class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2">
+          <span class="inline-block w-2 h-2 rounded-full bg-[#D5001C]"></span>
+          <h1 class="text-base font-bold text-slate-900">${safeTitle}</h1>
+        </div>
+        <p class="text-xs text-slate-500 mt-1">${safeBu} | 模型：${params.model}</p>
+      </div>
+      <span class="text-[11px] font-mono bg-slate-50 border border-slate-200 text-slate-600 px-2.5 py-1 rounded-md">Web Artifact</span>
+    </header>
+
+    <main class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <section class="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">情境或問題輸入</label>
+          <textarea id="user-input" rows="6" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]" placeholder="請輸入要交給 AI 處理的內容..."></textarea>
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">語氣與輸出風格</label>
+          <select id="tone-select" class="w-full text-xs border border-slate-300 rounded-lg p-2 bg-white focus:outline-none focus:border-[#D5001C]">
+            <option value="專業正式、條理分明">專業正式、條理分明</option>
+            <option value="簡潔扼要、直奔結論">簡潔扼要、直奔結論</option>
+            <option value="溫和同理、安撫為主">溫和同理、安撫為主</option>
+          </select>
+        </div>
+        <button id="run-btn" type="button" class="w-full bg-[#D5001C] hover:bg-[#B00017] text-white text-xs font-bold py-2.5 px-4 rounded-lg transition-colors">
+          執行 AI 生成
+        </button>
+        <div class="bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-[11px] text-slate-500">
+          需求摘要：${safeUiPrompt || '標準左右分欄互動工具'}
+        </div>
+      </section>
+
+      <section class="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-2.5 mb-3">
+          <span class="text-xs font-bold text-slate-800">AI 生成結果</span>
+          <button id="copy-btn" type="button" class="text-[11px] bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-md">
+            複製結果
+          </button>
+        </div>
+        <div id="status-bar" class="hidden text-xs mb-2 px-3 py-2 rounded-lg"></div>
+        <pre id="output-area" class="flex-1 min-h-[260px] whitespace-pre-wrap text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">尚未執行。請在左側輸入內容並點擊「執行 AI 生成」。</pre>
+        <div id="rag-sources" class="hidden mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-1"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const ARTIFACT_ID = ${escapedId};
+    const MODEL_NAME = ${escapedModel};
+    const FALLBACK_SYSTEM_PROMPT = ${escapedSystemPrompt};
+
+    const runBtn = document.getElementById('run-btn');
+    const copyBtn = document.getElementById('copy-btn');
+    const userInput = document.getElementById('user-input');
+    const toneSelect = document.getElementById('tone-select');
+    const outputArea = document.getElementById('output-area');
+    const statusBar = document.getElementById('status-bar');
+
+    function setStatus(msg, isError) {
+      statusBar.textContent = msg;
+      statusBar.className = isError
+        ? 'text-xs mb-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700'
+        : 'text-xs mb-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700';
+      statusBar.classList.remove('hidden');
+    }
+
+    runBtn.addEventListener('click', async () => {
+      const text = userInput.value.trim();
+      if (!text) {
+        setStatus('請先輸入內容再執行。', true);
+        return;
+      }
+      runBtn.disabled = true;
+      runBtn.textContent = '模型推論中...';
+      statusBar.classList.add('hidden');
+      outputArea.textContent = '正在連線至裕隆 Qwen 3.8 端點，請稍候...';
+
+      try {
+        const apiEndpoint = (window.location.origin && window.location.origin !== 'null')
+          ? window.location.origin + '/main/api/ai-hub/chat'
+          : 'http://localhost:13000/main/api/ai-hub/chat';
+        const resp = await fetch(apiEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            artifactId: ARTIFACT_ID,
+            model: MODEL_NAME,
+            systemPrompt: FALLBACK_SYSTEM_PROMPT,
+            prompt: '輸出風格：' + toneSelect.value + '\\n\\n使用者輸入：\\n' + text
+          })
+        });
+        const json = await resp.json();
+        const ragBox = document.getElementById('rag-sources');
+        if (json.success && json.reply) {
+          outputArea.textContent = json.reply;
+          setStatus('推論完成', false);
+          if (ragBox && Array.isArray(json.ragSources) && json.ragSources.length > 0) {
+            ragBox.innerHTML = '<div class="font-semibold text-slate-700">引用知識庫依據：</div>' + json.ragSources.map(function(s) {
+              return '<div class="text-slate-600">• ' + String(s.doc_title || '').replace(/</g, '&lt;') + '（第 ' + s.chunk_index + ' 段，相關度 ' + Math.round((s.score || 0) * 100) + '%）</div>';
+            }).join('');
+            ragBox.classList.remove('hidden');
+          } else if (ragBox) {
+            ragBox.classList.add('hidden');
+          }
+        } else {
+          outputArea.textContent = json.detail || json.error || '呼叫失敗';
+          setStatus('連線失敗：' + (json.error || '請確認內網或 VPN 狀態'), true);
+        }
+      } catch (err) {
+        outputArea.textContent = '請求異常：' + (err.message || err);
+        setStatus('發生網路錯誤', true);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = '執行 AI 生成';
+      }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(outputArea.textContent || '');
+        copyBtn.textContent = '已複製';
+        setTimeout(() => { copyBtn.textContent = '複製結果'; }, 1500);
+      } catch {
+        setStatus('瀏覽器不允許自動複製，請手動選取文字。', true);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function scanSensitiveContent(text: string): string[] {
+  const hits: string[] = [];
+  if (/[A-Z][12]\d{8}/.test(text)) hits.push('疑似台灣身分證字號');
+  if (/\b(?:\d[ -]*?){13,16}\b/.test(text) && /\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}/.test(text)) {
+    hits.push('疑似信用卡卡號');
+  }
+  if (/sk-[A-Za-z0-9_-]{12,}/.test(text)) hits.push('疑似 API 金鑰明文');
+  return hits;
+}
+
+function addDaysIso(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function ensureArtifactsTable(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ai_web_artifacts (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT,
+      business_unit TEXT DEFAULT '裕隆集團總部',
+      model TEXT NOT NULL DEFAULT 'qwen3.8-flash-medium',
+      system_prompt TEXT NOT NULL,
+      ui_prompt TEXT,
+      html_code TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
+
+  // Auto-migrate enterprise governance columns if missing
+  const existingCols = new Set(
+    (db.prepare('PRAGMA table_info(ai_web_artifacts)').all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  const extraCols: Array<[string, string]> = [
+    ['owner_email', "TEXT DEFAULT 'seed@yulon-group.com'"],
+    ['reviewer_email', "TEXT DEFAULT ''"],
+    ['review_note', "TEXT DEFAULT ''"],
+    ['daily_quota', 'INTEGER DEFAULT 50'],
+    ['daily_calls', 'INTEGER DEFAULT 0'],
+    ['quota_date', "TEXT DEFAULT ''"],
+    ['expires_at', "TEXT DEFAULT ''"],
+    ['visibility', "TEXT DEFAULT 'public'"],
+    ['kb_doc_ids', "TEXT DEFAULT '[]'"],
+  ];
+  for (const [col, def] of extraCols) {
+    if (!existingCols.has(col)) {
+      db.exec(`ALTER TABLE ai_web_artifacts ADD COLUMN ${col} ${def}`);
+    }
+  }
+  // Ensure existing published rows have a 90-day review expiry date & default KB bindings for seeded tools
+  db.prepare("UPDATE ai_web_artifacts SET expires_at = ? WHERE status = 'published' AND (expires_at IS NULL OR expires_at = '')").run(
+    addDaysIso(90),
+  );
+  db.prepare("UPDATE ai_web_artifacts SET visibility = 'public' WHERE visibility IS NULL OR visibility = ''").run();
+  db.prepare("UPDATE ai_web_artifacts SET kb_doc_ids = '[\"kb-carplus-sop\"]' WHERE id = 'cs-reply-assistant' AND (kb_doc_ids IS NULL OR kb_doc_ids = '' OR kb_doc_ids = '[]')").run();
+  db.prepare("UPDATE ai_web_artifacts SET kb_doc_ids = '[\"kb-yulon-energy-ev\"]' WHERE id = 'ev-fault-helper' AND (kb_doc_ids IS NULL OR kb_doc_ids = '' OR kb_doc_ids = '[]')").run();
+
+  const count = (db.prepare('SELECT count(*) as count FROM ai_web_artifacts').get() as { count: number }).count;
+  if (count === 0) {
+    const now = new Date().toISOString();
+    const seeds = [
+      {
+        id: 'cs-reply-assistant',
+        title: '客服客訴回覆生成器',
+        description: '依照集團服務規範與退費審查紅線，快速擬定客訴回覆信件',
+        business_unit: '格上租車',
+        model: 'qwen3.8-flash-medium',
+        system_prompt:
+          '你是裕隆集團資深客服主管，請根據以下原則撰寫繁體中文回覆：\n1. 先同理客戶情緒並致歉，語氣冷靜專業。\n2. 涉及費用爭議不可當場承諾退費，須註明「將於 2 個工作天內由專員核對帳單後回覆」。\n3. 結尾附上服務專線 0800-222-568，全文控制在 200 字以內。',
+        ui_prompt: '左右分欄排版，左側輸入客訴內容與選擇語氣，右側顯示 AI 回覆並提供一鍵複製按鈕。',
+        status: 'published',
+      },
+      {
+        id: 'ev-fault-helper',
+        title: '快充樁異常排障與工單助理',
+        description: '輸入站點代碼與異常現象，產出標準排障步驟與派工單摘要',
+        business_unit: '裕電俥電',
+        model: 'qwen3.8-flash-medium',
+        system_prompt:
+          '你是裕電俥電充電維運工程師。請根據現場回報的充電樁異常代碼與現象，輸出：\n1. 初步可能原因（最多 3 點）。\n2. 現場人員立即排查步驟。\n3. 結構化維修工單摘要（含建議備料與緊急等級）。',
+        ui_prompt: '左側輸入充電站點異常描述與狀態，右側輸出排障處方與工單文字，附一鍵複製功能。',
+        status: 'published',
+      },
+    ];
+
+    const stmt = db.prepare(`
+      INSERT INTO ai_web_artifacts (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const s of seeds) {
+      const html = buildStarterArtifactHtml({
+        id: s.id,
+        title: s.title,
+        businessUnit: s.business_unit,
+        model: s.model,
+        systemPrompt: s.system_prompt,
+        uiPrompt: s.ui_prompt,
+      });
+      stmt.run(s.id, s.title, s.description, s.business_unit, s.model, s.system_prompt, s.ui_prompt, html, s.status, now, now);
+    }
+  }
+}
+
+export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiRoutes(() => {
+  const router = new Hono();
+
+  // =========================================================================
+  // 0. Enterprise Authentication & Three-Tier RBAC Session Endpoints
+  // =========================================================================
+  router.get('/ai-hub/auth/me', (c) => {
+    const db = getDb();
+    try {
+      ensureUsersTable(db);
+    } finally {
+      db.close();
+    }
+    const user = resolveAuthUser(c);
+    return c.json({
+      authenticated: Boolean(user),
+      user: user ? { ...user, role_label: ROLE_LABELS[user.role] || user.role } : null,
+      sso: getSsoStatus(),
+      directory: SEED_ACCOUNTS.map((a) => ({
+        email: a.email,
+        display_name: a.display_name,
+        role: a.role,
+        role_label: ROLE_LABELS[a.role],
+        bu: a.business_unit,
+        title: a.title,
+      })),
+    });
+  });
+
+  router.post('/ai-hub/auth/login', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!email || !password) {
+      return c.json({ error: '請輸入企業信箱與密碼' }, 400);
+    }
+    const db = getDb();
+    try {
+      ensureUsersTable(db);
+      const row = db
+        .prepare('SELECT email, display_name, password_hash, role, business_unit, bu_code, title FROM ai_hub_users WHERE lower(email) = ?')
+        .get(email) as any;
+      if (!row || !verifyPassword(password, row.password_hash)) {
+        return c.json({ error: '帳號或密碼錯誤，請確認後重試。' }, 401);
+      }
+      const user: AuthUser = {
+        email: row.email,
+        display_name: row.display_name,
+        role: row.role,
+        bu: row.business_unit,
+        bu_code: row.bu_code,
+        title: row.title,
+      };
+      const token = signSessionToken(user);
+      c.header('Set-Cookie', buildSessionCookie(token));
+      return c.json({
+        success: true,
+        token,
+        user: { ...user, role_label: ROLE_LABELS[user.role] || user.role },
+        sso: getSsoStatus(),
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/auth/logout', (c) => {
+    c.header('Set-Cookie', buildClearSessionCookie());
+    return c.json({ success: true });
+  });
+
+  // Summary statistics across all 7 applications (syncs promptCount live from NocoBase 2)
+  router.get('/ai-hub/summary', async (c) => {
+    const db = getDb();
+    let promptCount = 0;
+    try {
+      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false');
+      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
+        promptCount = nb2Res.json.data.filter((r: any) => r.name || r.asset_code).length;
+      } else {
+        promptCount = (db.prepare('SELECT count(*) as count FROM ai_prompts').get() as { count: number }).count;
+      }
+    } catch {
+      promptCount = (db.prepare('SELECT count(*) as count FROM ai_prompts').get() as { count: number }).count;
+    }
+
+    try {
+      const skillCount = (db.prepare('SELECT count(*) as count FROM ai_skills').get() as { count: number }).count;
+      const kbCount = (db.prepare('SELECT count(*) as count FROM ai_knowledge_bases').get() as { count: number }).count;
+      const useCaseCount = (db.prepare('SELECT count(*) as count FROM ai_use_cases').get() as { count: number }).count;
+      const modelCount = (db.prepare('SELECT count(*) as count FROM ai_models').get() as { count: number }).count;
+      const benchmarkCount = (db.prepare('SELECT count(*) as count FROM ai_benchmarks').get() as { count: number }).count;
+      const complianceCount = (db.prepare('SELECT count(*) as count FROM ai_compliance').get() as { count: number }).count;
+
+      return c.json({
+        data: {
+          promptCount,
+          skillCount,
+          kbCount,
+          useCaseCount,
+          modelCount,
+          benchmarkCount,
+          complianceCount,
+        }
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 1. Prompts (Single Source of Truth: Live NocoBase 2 yulon_ai_prompts, with SQLite fallback)
+  router.get('/ai-hub/prompts', async (c) => {
+    try {
+      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false&sort[]=-id');
+      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
+        const mapped = nb2Res.json.data.map((r: any) => ({
+          id: r.asset_code || String(r.id),
+          nb2_id: r.id,
+          asset_code: r.asset_code || `prm-${r.id}`,
+          name: r.name || '未命名提示詞',
+          title: r.name || '未命名提示詞',
+          category: r.category || '',
+          business_unit: r.business_unit || '裕隆集團總部',
+          model_target: r.model_target || 'qwen3.8-27b',
+          system_prompt: r.system_prompt || '',
+          template_body: r.template_body || '',
+          content: [r.system_prompt, r.template_body].filter(Boolean).join('\n\n'),
+          variables: r.variables || '',
+          status: r.status || 'production',
+          rating: r.rating ?? 0,
+          usage_count: r.usage_count ?? 0,
+          author: r.author || '',
+          updated_at: r.updatedAt || r.updated_at_src || '',
+        }));
+        return c.json({ source: 'nocobase2-live', data: mapped });
+      }
+    } catch {
+      // Fall back to local SQLite if NocoBase 2 is offline
+    }
+
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_prompts ORDER BY usage_count DESC').all() as any[];
+      const mapped = rows.map((r) => ({
+        ...r,
+        title: r.name,
+        content: [r.system_prompt, r.template_body].filter(Boolean).join('\n\n'),
+      }));
+      return c.json({ source: 'sqlite-fallback', data: mapped });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 1b. Single Prompt Lookup by asset_code (e.g., prm-001) or NocoBase 2 ID for external systems
+  router.get('/ai-hub/prompts/:code', async (c) => {
+    const code = c.req.param('code');
+    try {
+      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false');
+      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
+        const found = nb2Res.json.data.find(
+          (r: any) => String(r.asset_code || '') === code || String(r.id) === code,
+        );
+        if (found) {
+          return c.json({
+            source: 'nocobase2-live',
+            data: {
+              id: found.asset_code || String(found.id),
+              nb2_id: found.id,
+              name: found.name,
+              business_unit: found.business_unit,
+              model_target: found.model_target,
+              system_prompt: found.system_prompt || '',
+              template_body: found.template_body || '',
+              content: [found.system_prompt, found.template_body].filter(Boolean).join('\n\n'),
+              variables: found.variables || '',
+              status: found.status || 'production',
+            },
+          });
+        }
+      }
+    } catch {
+      // ignore and fall back
+    }
+    return c.json({ error: `找不到提示詞編號：${code}` }, 404);
+  });
+
+  // 2. Skills
+  router.get('/ai-hub/skills', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_skills ORDER BY updated_at DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 3. Knowledge Bases
+  router.get('/ai-hub/knowledge', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_knowledge_bases ORDER BY doc_count DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 4. Use Cases
+  router.get('/ai-hub/use-cases', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_use_cases ORDER BY updated_at DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 5. Models
+  router.get('/ai-hub/models', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_models ORDER BY max_concurrency DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 6. Benchmarks
+  router.get('/ai-hub/benchmarks', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_benchmarks ORDER BY sample_size DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 7. Compliance
+  router.get('/ai-hub/compliance', (c) => {
+    const db = getDb();
+    try {
+      const rows = db.prepare('SELECT * FROM ai_compliance ORDER BY updated_at DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  // 8. Qwen 3.8 Gateway Status & Test Call Endpoint
+  router.get('/ai-hub/qwen-status', (c) => {
+    return c.json({
+      configured: true,
+      baseUrl: 'http://devAI.yulon-group.com:4000/v1',
+      endpoint: 'http://devAI.yulon-group.com:4000/v1/chat/completions',
+      defaultModel: 'qwen3.8-flash-medium',
+      availableModels: [
+        'qwen3.8-flash-medium',
+        'qwen3.8-27b',
+        'qwen3-coder-30b',
+        'qwen3.8-flash-high',
+        'qwen3-vl-8b',
+        'whisper-large-v3'
+      ],
+      networkRequirement: '裕隆集團內部網路或公司專線/VPN',
+      authScope: '集團全員內網可用',
+      costPolicy: '免費 (集團總部 AI Hub 算力補貼)'
+    });
+  });
+
+  router.options('/ai-hub/chat', (c) => {
+    c.header('Access-Control-Allow-Origin', '*');
+    c.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type');
+    return c.body(null, 204);
+  });
+
+  router.post('/ai-hub/chat', async (c) => {
+    // Allow sandboxed iframes (origin: null) to call ONLY this chat proxy endpoint
+    c.header('Access-Control-Allow-Origin', '*');
+    const body = await c.req.json().catch(() => ({}));
+    const prompt = body.prompt || body.message || '測試裕隆 Qwen 3.8 算力連線';
+    let model = body.model || 'qwen3.8-27b';
+    let systemPrompt = typeof body.systemPrompt === 'string' ? body.systemPrompt.trim() : '';
+    const todayStr = new Date().toISOString().slice(0, 10);
+    let quotaInfo: { daily_calls: number; daily_quota: number } | null = null;
+    let ragSources: Array<{ doc_id: string; doc_title: string; business_unit: string; chunk_index: number; score: number }> = [];
+    let boundKbDocIds: string[] = Array.isArray(body.kbDocIds) ? body.kbDocIds.map(String) : [];
+    let artifactBu = '';
+
+    if (body.artifactId) {
+      const db = getDb();
+      try {
+        ensureArtifactsTable(db);
+        const row = db
+          .prepare('SELECT model, system_prompt, business_unit, kb_doc_ids, daily_quota, daily_calls, quota_date FROM ai_web_artifacts WHERE id = ?')
+          .get(String(body.artifactId)) as
+          | {
+              model?: string;
+              system_prompt?: string;
+              business_unit?: string;
+              kb_doc_ids?: string;
+              daily_quota?: number;
+              daily_calls?: number;
+              quota_date?: string;
+            }
+          | undefined;
+        if (row) {
+          if (row.model) model = row.model;
+          if (row.system_prompt) systemPrompt = row.system_prompt;
+          artifactBu = row.business_unit || '';
+          if (boundKbDocIds.length === 0 && row.kb_doc_ids) {
+            try {
+              const parsed = JSON.parse(row.kb_doc_ids);
+              if (Array.isArray(parsed)) boundKbDocIds = parsed.map(String);
+            } catch {
+              // ignore malformed json
+            }
+          }
+          const quota = Number(row.daily_quota ?? 50);
+          const calls = row.quota_date === todayStr ? Number(row.daily_calls ?? 0) : 0;
+          if (calls >= quota) {
+            return c.json(
+              {
+                success: false,
+                error: `已達今日算力配額上限（${calls}/${quota} 次），請明天再試或向總部申請調高配額。`,
+                quotaExceeded: true,
+              },
+              429,
+            );
+          }
+          quotaInfo = { daily_calls: calls + 1, daily_quota: quota };
+        }
+      } finally {
+        db.close();
+      }
+    }
+
+    // Auto-inject bound RAG knowledge base chunks if artifact has kb_doc_ids configured
+    if (boundKbDocIds.length > 0) {
+      const db = getDb();
+      try {
+        ensureKbTables(db);
+        let kbChunks: any[] = [];
+        if (boundKbDocIds.includes('*')) {
+          kbChunks = artifactBu
+            ? db.prepare('SELECT * FROM ai_kb_chunks WHERE business_unit = ?').all(artifactBu)
+            : db.prepare('SELECT * FROM ai_kb_chunks').all();
+        } else {
+          const placeholders = boundKbDocIds.map(() => '?').join(',');
+          kbChunks = db
+            .prepare(`SELECT * FROM ai_kb_chunks WHERE doc_id IN (${placeholders})`)
+            .all(...boundKbDocIds);
+        }
+        const scored = kbChunks
+          .map((ch) => ({ ...ch, score: scoreChunk(String(prompt), ch.chunk_text) }))
+          .filter((ch) => ch.score > 0.03)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 3);
+        // If user query is very short and scores low, still provide top 2 chunks of explicitly bound docs so policy rules apply
+        const selected = scored.length > 0 ? scored : kbChunks.slice(0, 2).map((ch) => ({ ...ch, score: 0.5 }));
+        if (selected.length > 0) {
+          ragSources = selected.map((s) => ({
+            doc_id: s.doc_id,
+            doc_title: s.doc_title,
+            business_unit: s.business_unit,
+            chunk_index: s.chunk_index,
+            score: s.score,
+          }));
+          const ctxBlock = selected
+            .map((s) => `[知識庫依據：${s.doc_title} 第 ${s.chunk_index} 段]\n${s.chunk_text}`)
+            .join('\n\n');
+          systemPrompt =
+            (systemPrompt ? `${systemPrompt}\n\n` : '') +
+            `以下為本工具掛載之企業知識庫正式條文，回覆時請嚴格遵守其中金額門檻、流程紅線與聯絡方式，不可與條文矛盾：\n${ctxBlock}`;
+        }
+      } finally {
+        db.close();
+      }
+    }
+
+    const messages: Array<{ role: string; content: string }> = [];
+    if (systemPrompt) {
+      messages.push({ role: 'system', content: systemPrompt });
+    }
+    messages.push({ role: 'user', content: prompt });
+
+    const callGateway = async (targetModel: string, timeoutMs: number) => {
+      return fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+        method: 'POST',
+        headers: getQwenHeaders(),
+        body: JSON.stringify({
+          model: targetModel,
+          messages,
+          temperature: 0.7,
+          max_tokens: 800,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    };
+
+    try {
+      let activeModel = model;
+      // Use a fast 6s timeout for non-27b models so offline workers fail over quickly, and 60s for live qwen3.8-27b
+      let resp: Response;
+      try {
+        resp = await callGateway(activeModel, activeModel === 'qwen3.8-27b' ? 60000 : 6000);
+      } catch (firstErr: any) {
+        if (activeModel !== 'qwen3.8-27b') {
+          resp = await callGateway('qwen3.8-27b', 60000);
+          activeModel = 'qwen3.8-27b';
+        } else {
+          throw firstErr;
+        }
+      }
+
+      // If requested model worker is offline on LiteLLM (HTTP 500), auto-fallback to live qwen3.8-27b
+      if (!resp.ok && resp.status >= 500 && activeModel !== 'qwen3.8-27b') {
+        const retryResp = await callGateway('qwen3.8-27b', 60000);
+        if (retryResp.ok) {
+          resp = retryResp;
+          activeModel = 'qwen3.8-27b';
+        }
+      }
+
+      if (resp.ok) {
+        const json: any = await resp.json();
+        const reply = json?.choices?.[0]?.message?.content || '';
+        if (body.artifactId && quotaInfo) {
+          const db = getDb();
+          try {
+            db.prepare('UPDATE ai_web_artifacts SET daily_calls = ?, quota_date = ? WHERE id = ?').run(
+              quotaInfo.daily_calls,
+              todayStr,
+              String(body.artifactId),
+            );
+          } finally {
+            db.close();
+          }
+        }
+        return c.json({
+          success: true,
+          model: activeModel,
+          fallbackFrom: activeModel !== model ? model : undefined,
+          quota: quotaInfo,
+          ragSources,
+          reply,
+          data: json,
+        });
+      }
+
+      return c.json({
+        success: false,
+        error: `HTTP ${resp.status}: ${await resp.text()}`,
+        endpoint: 'http://devAI.yulon-group.com:4000/v1/chat/completions'
+      });
+    } catch (e: any) {
+      const isTimeout = e?.name === 'TimeoutError' || /timeout|aborted/i.test(String(e?.message || ''));
+      return c.json({
+        success: false,
+        error: isTimeout ? '模型推論逾時（超過 60 秒）' : (e.message || '連線異常'),
+        detail: isTimeout
+          ? '已連通裕隆內網閘道，但模型（qwen3.8-27b）本次推論耗時超過 60 秒。請縮短輸入字數後重試。'
+          : '無法連線至裕隆內網算力網關 (devAI.yulon-group.com:4000)。請確認公司內網或 VPN 連線狀態。',
+        endpoint: 'http://devAI.yulon-group.com:4000/v1/chat/completions',
+        fallbackAvailable: true
+      });
+    }
+  });
+
+  // 9. Web Artifacts Studio CRUD, Real Session RBAC, Private/Public Split & RAG Binding
+  function requireAuth(c: any): { user: AuthUser | null; unauthResp?: Response } {
+    const user = resolveAuthUser(c);
+    if (!user) {
+      return {
+        user: null,
+        unauthResp: c.json({ error: '請先登入裕隆企業帳號後再執行此操作。', requireLogin: true }, 401),
+      };
+    }
+    return { user };
+  }
+
+  router.get('/ai-hub/artifacts', (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      let rows: any[];
+      if (user.role === 'group-admin') {
+        rows = db
+          .prepare("SELECT * FROM ai_web_artifacts WHERE visibility = 'public' OR owner_email = ? ORDER BY updated_at DESC")
+          .all(user.email);
+      } else if (user.role === 'member') {
+        rows = db
+          .prepare(
+            "SELECT * FROM ai_web_artifacts WHERE (visibility = 'private' AND owner_email = ?) OR (visibility = 'public' AND status = 'published' AND (business_unit = ? OR business_unit = '裕隆集團總部')) ORDER BY updated_at DESC",
+          )
+          .all(user.email, user.bu);
+      } else {
+        rows = db
+          .prepare(
+            "SELECT * FROM ai_web_artifacts WHERE (visibility = 'private' AND owner_email = ?) OR (visibility = 'public' AND business_unit = ?) ORDER BY updated_at DESC",
+          )
+          .all(user.email, user.bu);
+      }
+      return c.json({ data: rows, scope: { role: user.role, bu: user.bu, email: user.email } });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.get('/ai-hub/artifacts/:id', (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const row = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      if (!row) return c.json({ error: '找不到指定的 AI 工具' }, 404);
+      if (row.visibility === 'private' && row.owner_email !== user.email && user.role !== 'group-admin') {
+        return c.json({ error: '越權攔截：此為其他同仁的個人私有工具' }, 403);
+      }
+      if (row.visibility !== 'private' && user.role !== 'group-admin' && row.business_unit !== user.bu && row.business_unit !== '裕隆集團總部') {
+        return c.json({ error: `越權攔截：${user.bu} 帳號無法檢視 ${row.business_unit} 的工具資料` }, 403);
+      }
+      return c.json({ data: row });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/artifacts', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const body = await c.req.json().catch(() => ({}));
+    const now = new Date().toISOString();
+    const rawId = typeof body.id === 'string' && body.id.trim()
+      ? body.id.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-')
+      : `artifact-${Date.now()}`;
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : '未命名 AI 工具';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const businessUnit =
+      user.role === 'group-admin'
+        ? typeof body.business_unit === 'string' && body.business_unit.trim()
+          ? body.business_unit.trim()
+          : '裕隆集團總部'
+        : user.bu;
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen3.8-27b';
+    const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : '';
+    const uiPrompt = typeof body.ui_prompt === 'string' ? body.ui_prompt : '';
+    const dailyQuota = Math.max(1, Math.min(500, Number(body.daily_quota ?? 50)));
+    // General member accounts can only create/maintain personal private tools
+    const requestedVisibility = body.visibility === 'private' ? 'private' : 'public';
+    const visibility = user.role === 'member' ? 'private' : requestedVisibility;
+    const kbDocIdsArr = Array.isArray(body.kb_doc_ids)
+      ? body.kb_doc_ids.map((x: any) => String(x).trim()).filter(Boolean)
+      : [];
+    const kbDocIdsJson = JSON.stringify(kbDocIdsArr);
+    const htmlCode = typeof body.html_code === 'string' && body.html_code.trim()
+      ? body.html_code
+      : buildStarterArtifactHtml({ id: rawId, title, businessUnit, model, systemPrompt, uiPrompt });
+
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const existing = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(rawId) as any;
+      if (existing) {
+        if (existing.visibility === 'private' && existing.owner_email !== user.email && user.role !== 'group-admin') {
+          return c.json({ error: '越權攔截：無法修改其他同仁的個人私有工具' }, 403);
+        }
+        if (user.role === 'member' && existing.owner_email !== user.email) {
+          return c.json({ error: '權限不足：一般同仁僅可編輯自己建立的個人私有工具' }, 403);
+        }
+        if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
+          return c.json({ error: `越權攔截：無法修改其他事業體（${existing.business_unit}）的工具` }, 403);
+        }
+      }
+
+      const createdAt = existing?.created_at || now;
+      // Private tools are immediately usable without approval; public tools follow review workflow
+      const nextStatus =
+        visibility === 'private'
+          ? 'private_ready'
+          : user.role === 'group-admin' && existing?.status === 'published'
+            ? 'published'
+            : 'draft';
+
+      db.prepare(`
+        INSERT OR REPLACE INTO ai_web_artifacts
+        (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, created_at, updated_at, owner_email, reviewer_email, review_note, daily_quota, daily_calls, quota_date, expires_at, visibility, kb_doc_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        rawId,
+        title,
+        description,
+        businessUnit,
+        model,
+        systemPrompt,
+        uiPrompt,
+        htmlCode,
+        nextStatus,
+        createdAt,
+        now,
+        existing?.owner_email || user.email,
+        existing?.reviewer_email || '',
+        existing?.review_note || '',
+        dailyQuota,
+        existing?.daily_calls || 0,
+        existing?.quota_date || '',
+        existing?.expires_at || '',
+        visibility,
+        kbDocIdsJson,
+      );
+
+      const saved = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(rawId);
+      return c.json({ data: saved });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.delete('/ai-hub/artifacts/:id', (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const existing = db.prepare('SELECT business_unit, owner_email, visibility FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      if (!existing) return c.json({ success: true, id });
+      if (existing.visibility === 'private' && existing.owner_email !== user.email && user.role !== 'group-admin') {
+        return c.json({ error: '越權攔截：無法刪除其他同仁的個人私有工具' }, 403);
+      }
+      if (user.role === 'member' && existing.owner_email !== user.email) {
+        return c.json({ error: '權限不足：一般同仁僅可刪除自己的個人私有工具' }, 403);
+      }
+      if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
+        return c.json({ error: `越權攔截：無權刪除 ${existing.business_unit} 的工具` }, 403);
+      }
+      db.prepare('DELETE FROM ai_web_artifacts WHERE id = ?').run(id);
+      return c.json({ success: true, id });
+    } finally {
+      db.close();
+    }
+  });
+
+  // Guardrail 3 & 4: Submit for Review (with PII / Secret scan)
+  router.post('/ai-hub/artifacts/:id/submit-review', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role === 'member') {
+      return c.json({ error: '權限不足：一般同仁僅可建立個人私有工具，如需公開上架市集請洽所屬事業體 AI 種子窗口。' }, 403);
+    }
+    const id = c.req.param('id');
+    const now = new Date().toISOString();
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const existing = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      if (!existing) return c.json({ error: '請先儲存草稿後再提交審核' }, 404);
+      if (existing.visibility === 'private') {
+        return c.json({ error: '此工具目前為「個人私有」，請先切換為「公開發布」並儲存後再提交審核。' }, 400);
+      }
+      if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
+        return c.json({ error: `越權攔截：無權提交 ${existing.business_unit} 的工具` }, 403);
+      }
+
+      const sensitiveHits = scanSensitiveContent(`${existing.system_prompt || ''}\n${existing.html_code || ''}`);
+      if (sensitiveHits.length > 0) {
+        return c.json(
+          {
+            error: `敏感資料掃描未通過：偵測到「${sensitiveHits.join('、')}」，請移除機密或個資後再提交審核。`,
+            sensitiveHits,
+          },
+          400,
+        );
+      }
+
+      db.prepare('UPDATE ai_web_artifacts SET status = ?, review_note = ?, updated_at = ? WHERE id = ?').run(
+        'pending_review',
+        `由 ${user.email} 提交審核，等待審核窗口核准。`,
+        now,
+        id,
+      );
+      const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id);
+      return c.json({ data: updated });
+    } finally {
+      db.close();
+    }
+  });
+
+  // Guardrail 3: Reviewer / Group-Admin Approve or Reject (sets 90-day expiry on approval)
+  router.post('/ai-hub/artifacts/:id/review', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const decision = body.decision === 'reject' ? 'reject' : 'approve';
+    const note = typeof body.review_note === 'string' ? body.review_note.trim() : '';
+    const now = new Date().toISOString();
+
+    if (user.role !== 'bu-reviewer' && user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅事業體審核主管或總部審核員可核准發佈。' }, 403);
+    }
+
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const existing = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      if (!existing) return c.json({ error: '找不到指定的 AI 工具' }, 404);
+      if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
+        return c.json({ error: `越權攔截：${user.bu} 審核主管無法核准 ${existing.business_unit} 的工具` }, 403);
+      }
+
+      if (decision === 'approve') {
+        const expiresAt = addDaysIso(90);
+        db.prepare(
+          'UPDATE ai_web_artifacts SET status = ?, reviewer_email = ?, review_note = ?, expires_at = ?, updated_at = ? WHERE id = ?',
+        ).run('published', user.email, note || '審核通過，核准正式發佈（90 天後自動覆核）。', expiresAt, now, id);
+      } else {
+        db.prepare(
+          'UPDATE ai_web_artifacts SET status = ?, reviewer_email = ?, review_note = ?, updated_at = ? WHERE id = ?',
+        ).run('rejected', user.email, note || '已退回修訂，請依規範調整提示詞或介面後重新提交。', now, id);
+      }
+
+      const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id);
+      return c.json({
+        data: updated,
+        publishUrl: decision === 'approve' ? `/main/api/ai-hub/artifacts/${id}/render` : undefined,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  // Legacy direct publish restricted to reviewers / group-admin
+  router.post('/ai-hub/artifacts/:id/publish', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    if (user.role !== 'bu-reviewer' && user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：請先點擊「提交審核」，由事業體審核主管核准後發佈。' }, 403);
+    }
+    const now = new Date().toISOString();
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const existing = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      if (!existing) return c.json({ error: '請先儲存草稿後再發佈' }, 404);
+      const expiresAt = addDaysIso(90);
+      db.prepare('UPDATE ai_web_artifacts SET status = ?, reviewer_email = ?, expires_at = ?, updated_at = ? WHERE id = ?').run(
+        'published',
+        user.email,
+        expiresAt,
+        now,
+        id,
+      );
+      const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id);
+      return c.json({
+        data: updated,
+        publishUrl: `/main/api/ai-hub/artifacts/${id}/render`,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  // Guardrail 1: Strict CSP + published-only (or private-owner-only) standalone render
+  router.get('/ai-hub/artifacts/:id/render', (c) => {
+    const id = c.req.param('id');
+    const authUser = resolveAuthUser(c);
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      const row = db.prepare('SELECT html_code, status, visibility, owner_email, expires_at FROM ai_web_artifacts WHERE id = ?').get(id) as
+        | { html_code?: string; status?: string; visibility?: string; owner_email?: string; expires_at?: string }
+        | undefined;
+      if (!row || !row.html_code) {
+        return c.html('<!DOCTYPE html><html lang="zh-TW"><body style="font-family:sans-serif;padding:40px;"><h2>找不到指定的 AI 工具</h2></body></html>', 404);
+      }
+      if (row.visibility === 'private') {
+        if (!authUser || (authUser.email !== row.owner_email && authUser.role !== 'group-admin')) {
+          return c.html(
+            '<!DOCTYPE html><html lang="zh-TW"><body style="font-family:sans-serif;padding:40px;"><h2>此為個人私有工具</h2><p>請先登入建立者企業帳號後方可開啟使用。</p></body></html>',
+            403,
+          );
+        }
+      } else if (row.status !== 'published') {
+        return c.html(
+          '<!DOCTYPE html><html lang="zh-TW"><body style="font-family:sans-serif;padding:40px;"><h2>此工具尚未通過審核發佈</h2><p>目前狀態：' +
+            row.status +
+            '。請由事業體審核主管於 AI 工具建置中心核准後再開啟獨立網址。</p></body></html>',
+          403,
+        );
+      }
+      c.header(
+        'Content-Security-Policy',
+        "default-src 'none'; script-src 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'unsafe-inline' https://cdn.tailwindcss.com; connect-src 'self' http://localhost:13000; img-src 'self' data:; frame-ancestors 'self' http://localhost:13001;",
+      );
+      c.header('X-Content-Type-Options', 'nosniff');
+      return c.html(row.html_code);
+    } finally {
+      db.close();
+    }
+  });
+
+  function compileBlueprintToHtml(params: {
+    id: string;
+    title: string;
+    businessUnit: string;
+    model: string;
+    systemPrompt: string;
+    blueprint: {
+      subtitle?: string;
+      submit_label?: string;
+      output_title?: string;
+      fields: Array<{
+        id: string;
+        label: string;
+        type: 'text' | 'textarea' | 'number' | 'select' | 'checkbox' | 'radio' | 'range' | 'date';
+        placeholder?: string;
+        options?: string[];
+        min?: number;
+        max?: number;
+        step?: number;
+        default?: string | number;
+      }>;
+    };
+  }): string {
+    const esc = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const safeTitle = esc(params.title);
+    const safeBu = esc(params.businessUnit);
+    const safeSub = esc(params.blueprint.subtitle || `${params.businessUnit} 專屬 AI 互動工具`);
+    const safeSubmit = esc(params.blueprint.submit_label || '執行 AI 生成');
+    const safeOutTitle = esc(params.blueprint.output_title || 'AI 生成結果');
+    const fields = Array.isArray(params.blueprint.fields) && params.blueprint.fields.length > 0
+      ? params.blueprint.fields
+      : [{ id: 'input', label: '需求內容', type: 'textarea' as const, placeholder: '請輸入內容...' }];
+
+    const normOpts = (arr: any, fallback: string[]) => {
+      if (!Array.isArray(arr) || arr.length === 0) return fallback;
+      return arr.map((o) =>
+        typeof o === 'string' ? o : String(o?.label || o?.name || o?.value || o?.id || ''),
+      ).filter(Boolean);
+    };
+
+    const fieldsHtml = fields
+      .map((f, idx) => {
+        const fid = esc(f.id || `field_${idx}`);
+        const flabel = esc(f.label || `欄位 ${idx + 1}`);
+        const fph = esc(f.placeholder || '');
+        const rawType = String(f.type || 'text').toLowerCase();
+        const ftype =
+          rawType.includes('checkbox') || rawType.includes('multi')
+            ? 'checkbox'
+            : rawType.includes('slider') || rawType.includes('range')
+              ? 'range'
+              : rawType.includes('radio')
+                ? 'radio'
+                : rawType.includes('select') || rawType.includes('dropdown')
+                  ? 'select'
+                  : rawType.includes('textarea') || rawType.includes('long')
+                    ? 'textarea'
+                    : rawType.includes('date')
+                      ? 'date'
+                      : rawType.includes('num') || rawType.includes('int')
+                        ? 'number'
+                        : 'text';
+        if (ftype === 'textarea') {
+          return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><textarea data-field-id="${fid}" data-field-label="${flabel}" data-field-type="textarea" rows="4" placeholder="${fph}" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]">${esc(String(f.default ?? ''))}</textarea></div>`;
+        }
+        if (ftype === 'select') {
+          const opts = normOpts(f.options, ['標準選項']).map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join('');
+          return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><select data-field-id="${fid}" data-field-label="${flabel}" data-field-type="select" class="w-full text-xs border border-slate-300 rounded-lg p-2 bg-white focus:outline-none focus:border-[#D5001C]">${opts}</select></div>`;
+        }
+        if (ftype === 'checkbox') {
+          const opts = normOpts(f.options, ['項目一', '項目二'])
+            .map(
+              (o) =>
+                `<label class="inline-flex items-center gap-1.5 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 cursor-pointer hover:bg-slate-100"><input type="checkbox" name="${fid}" value="${esc(o)}" class="accent-[#D5001C]" /><span>${esc(o)}</span></label>`,
+            )
+            .join('');
+          return `<div data-field-group="${fid}" data-field-label="${flabel}" data-field-type="checkbox"><div class="text-xs font-bold text-slate-700 mb-1.5">${flabel}</div><div class="flex flex-wrap gap-2">${opts}</div></div>`;
+        }
+        if (ftype === 'radio') {
+          const opts = normOpts(f.options, ['選項一', '選項二'])
+            .map(
+              (o, i) =>
+                `<label class="inline-flex items-center gap-1.5 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 cursor-pointer hover:bg-slate-100"><input type="radio" name="${fid}" value="${esc(o)}" ${i === 0 ? 'checked' : ''} class="accent-[#D5001C]" /><span>${esc(o)}</span></label>`,
+            )
+            .join('');
+          return `<div data-field-group="${fid}" data-field-label="${flabel}" data-field-type="radio"><div class="text-xs font-bold text-slate-700 mb-1.5">${flabel}</div><div class="flex flex-wrap gap-2">${opts}</div></div>`;
+        }
+        if (ftype === 'range') {
+          const min = Number(f.min ?? 0);
+          const max = Number(f.max ?? 100);
+          const step = Number(f.step ?? 1);
+          const def = Number(f.default ?? Math.round((min + max) / 2));
+          return `<div><div class="flex items-center justify-between mb-1"><label class="text-xs font-bold text-slate-700">${flabel}</label><span id="val-${fid}" class="text-xs font-mono font-bold text-[#D5001C]">${def.toLocaleString()}</span></div><input type="range" data-field-id="${fid}" data-field-label="${flabel}" data-field-type="range" min="${min}" max="${max}" step="${step}" value="${def}" oninput="document.getElementById('val-${fid}').textContent=Number(this.value).toLocaleString()" class="w-full accent-[#D5001C]" /><div class="flex justify-between text-[10px] font-mono text-slate-400"><span>${min.toLocaleString()}</span><span>${max.toLocaleString()}</span></div></div>`;
+        }
+        const htmlType = ftype === 'number' ? 'number' : ftype === 'date' ? 'date' : 'text';
+        return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><input type="${htmlType}" data-field-id="${fid}" data-field-label="${flabel}" data-field-type="${htmlType}" placeholder="${fph}" value="${esc(String(f.default ?? ''))}" class="w-full text-xs border border-slate-300 rounded-lg p-2 focus:outline-none focus:border-[#D5001C]" /></div>`;
+      })
+      .join('\n        ');
+
+    return `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-100 text-slate-800 min-h-screen p-4 md:p-6" spellcheck="false" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-5xl mx-auto space-y-4">
+    <header class="bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2">
+          <span class="inline-block w-2 h-2 rounded-full bg-[#D5001C]"></span>
+          <h1 class="text-base font-bold text-slate-900">${safeTitle}</h1>
+        </div>
+        <p class="text-xs text-slate-500 mt-1">${safeBu} | ${safeSub}</p>
+      </div>
+      <span class="text-[11px] font-mono bg-slate-50 border border-slate-200 text-slate-600 px-2.5 py-1 rounded-md">${esc(params.model)}</span>
+    </header>
+
+    <main class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <section class="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3.5">
+        ${fieldsHtml}
+        <button id="run-btn" type="button" class="w-full bg-[#D5001C] hover:bg-[#B00017] text-white text-xs font-bold py-2.5 px-4 rounded-lg transition-colors">
+          ${safeSubmit}
+        </button>
+      </section>
+
+      <section class="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-2.5 mb-3">
+          <span class="text-xs font-bold text-slate-800">${safeOutTitle}</span>
+          <button id="copy-btn" type="button" class="text-[11px] bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-md">
+            一鍵複製
+          </button>
+        </div>
+        <div id="status-bar" class="hidden text-xs mb-2 px-3 py-2 rounded-lg"></div>
+        <pre id="output-area" class="flex-1 min-h-[280px] whitespace-pre-wrap text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">尚未執行。請填寫左側欄位並點擊「${safeSubmit}」。</pre>
+        <div id="rag-sources" class="hidden mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-1"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const ARTIFACT_ID = ${JSON.stringify(params.id)};
+    const MODEL_NAME = ${JSON.stringify(params.model)};
+    const FALLBACK_SYSTEM_PROMPT = ${JSON.stringify(params.systemPrompt)};
+
+    const runBtn = document.getElementById('run-btn');
+    const copyBtn = document.getElementById('copy-btn');
+    const outputArea = document.getElementById('output-area');
+    const statusBar = document.getElementById('status-bar');
+
+    function setStatus(msg, isError) {
+      statusBar.textContent = msg;
+      statusBar.className = isError
+        ? 'text-xs mb-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700'
+        : 'text-xs mb-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700';
+      statusBar.classList.remove('hidden');
+    }
+
+    function collectFormSummary() {
+      const lines = [];
+      document.querySelectorAll('[data-field-id]').forEach((el) => {
+        const label = el.getAttribute('data-field-label') || el.getAttribute('data-field-id');
+        lines.push(label + '：' + (el.value || '（未填寫）'));
+      });
+      document.querySelectorAll('[data-field-group]').forEach((grp) => {
+        const label = grp.getAttribute('data-field-label');
+        const checked = Array.from(grp.querySelectorAll('input:checked')).map((i) => i.value);
+        lines.push(label + '：' + (checked.length > 0 ? checked.join('、') : '（未勾選）'));
+      });
+      return lines.join('\\n');
+    }
+
+    runBtn.addEventListener('click', async () => {
+      const summary = collectFormSummary();
+      runBtn.disabled = true;
+      runBtn.textContent = '模型推論中...';
+      statusBar.classList.add('hidden');
+      outputArea.textContent = '正在連線至裕隆 Qwen 3.8 端點，請稍候...';
+
+      try {
+        const apiUrl = (window.location.origin && window.location.origin !== 'null')
+          ? window.location.origin + '/main/api/ai-hub/chat'
+          : 'http://localhost:13000/main/api/ai-hub/chat';
+        const resp = await fetch(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            artifactId: ARTIFACT_ID,
+            model: MODEL_NAME,
+            systemPrompt: FALLBACK_SYSTEM_PROMPT,
+            prompt: summary
+          })
+        });
+        const json = await resp.json();
+        const ragBox = document.getElementById('rag-sources');
+        if (json.success && json.reply) {
+          outputArea.textContent = json.reply;
+          setStatus('推論完成', false);
+          if (ragBox && Array.isArray(json.ragSources) && json.ragSources.length > 0) {
+            ragBox.innerHTML = '<div class="font-semibold text-slate-700">引用知識庫依據：</div>' + json.ragSources.map(function(s) {
+              return '<div class="text-slate-600">• ' + String(s.doc_title || '').replace(/</g, '&lt;') + '（第 ' + s.chunk_index + ' 段，相關度 ' + Math.round((s.score || 0) * 100) + '%）</div>';
+            }).join('');
+            ragBox.classList.remove('hidden');
+          } else if (ragBox) {
+            ragBox.classList.add('hidden');
+          }
+        } else {
+          outputArea.textContent = json.detail || json.error || '呼叫失敗';
+          setStatus('執行失敗：' + (json.error || '請稍後重試'), true);
+        }
+      } catch (err) {
+        outputArea.textContent = '請求異常：' + (err.message || err);
+        setStatus('發生網路錯誤', true);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = ${JSON.stringify(params.blueprint.submit_label || '執行 AI 生成')};
+      }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(outputArea.textContent || '');
+        copyBtn.textContent = '已複製';
+        setTimeout(() => { copyBtn.textContent = '一鍵複製'; }, 1500);
+      } catch {
+        setStatus('瀏覽器不允許自動複製，請手動選取文字。', true);
+      }
+    });
+  </script>
+</body>
+</html>`;
+  }
+
+  function parseUiPromptToBlueprint(title: string, uiPrompt: string) {
+    const text = String(uiPrompt || '').trim();
+    const fields: Array<any> = [];
+    if (text) {
+      // Split numbered or punctuated segments: 1. ... 2. ... or 、 / ； / 換行
+      const segments = text
+        .replace(/右側[\s\S]*$/i, '')
+        .split(/(?:\r?\n|；|;|(?=\d+[\.、\)）]\s*))/)
+        .map((s) => s.replace(/^\d+[\.、\)）]\s*/, '').replace(/^.*?(?:左側|左欄|表單)?(?:包含|要有|有|提供)[：:]\s*/, '').trim())
+        .filter((s) => s.length >= 2);
+
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        const parenMatch = seg.match(/[（(]([^）)]+)[）)]/);
+        const insideParen = parenMatch ? parenMatch[1] : '';
+        const cleanLabel = seg
+          .replace(/[（(][^）)]*[）)]/g, '')
+          .replace(/(?:文字欄位|輸入框|欄位|多選核取方塊|核取方塊|多選框|多選|單選框|單選|下拉選單|下拉|選單|滑桿|範圍|日期選擇器|日期|數字|按鈕)$/g, '')
+          .trim() || `欄位 ${i + 1}`;
+
+        const rawOpts = insideParen
+          ? insideParen.split(/[、,，/｜|]/).map((x) => x.trim()).filter(Boolean)
+          : [];
+
+        if (/核取|多選|checkbox|勾選/i.test(seg)) {
+          fields.push({
+            id: `field_${i + 1}`,
+            label: cleanLabel,
+            type: 'checkbox',
+            options: rawOpts.length > 0 ? rawOpts : ['選項一', '選項二', '選項三'],
+          });
+        } else if (/滑桿|slider|range|拉桿/i.test(seg)) {
+          const nums = (insideParen || seg).match(/\d+/g)?.map(Number) || [];
+          const min = nums.length >= 2 ? Math.min(nums[0], nums[1]) : 0;
+          const max = nums.length >= 2 ? Math.max(nums[0], nums[1]) : 100;
+          const step = max - min >= 10000 ? 1000 : max - min >= 1000 ? 100 : 1;
+          fields.push({
+            id: `field_${i + 1}`,
+            label: cleanLabel,
+            type: 'range',
+            min,
+            max,
+            step,
+            default: Math.round((min + max) / 2),
+          });
+        } else if (/單選|radio/i.test(seg)) {
+          fields.push({
+            id: `field_${i + 1}`,
+            label: cleanLabel,
+            type: 'radio',
+            options: rawOpts.length > 0 ? rawOpts : ['標準', '急件'],
+          });
+        } else if (/下拉|選單|select|語氣|類型|分類/i.test(seg)) {
+          fields.push({
+            id: `field_${i + 1}`,
+            label: cleanLabel,
+            type: 'select',
+            options: rawOpts.length > 0 ? rawOpts : ['專業正式', '簡潔扼要', '溫和同理'],
+          });
+        } else if (/日期|時間|date/i.test(seg)) {
+          fields.push({ id: `field_${i + 1}`, label: cleanLabel, type: 'date' });
+        } else if (/金額|預算|數量|天數|年齡|number/i.test(seg)) {
+          fields.push({ id: `field_${i + 1}`, label: cleanLabel, type: 'number', placeholder: `請輸入${cleanLabel}` });
+        } else if (/內容|描述|逐字稿|信件|條款|抱怨|問題|多行|textarea|備註/i.test(seg)) {
+          fields.push({ id: `field_${i + 1}`, label: cleanLabel, type: 'textarea', placeholder: `請輸入${cleanLabel}...` });
+        } else {
+          fields.push({ id: `field_${i + 1}`, label: cleanLabel, type: 'text', placeholder: `請輸入${cleanLabel}` });
+        }
+      }
+    }
+
+    if (fields.length === 0) {
+      fields.push({ id: 'user_input', label: '需求內容輸入', type: 'textarea', placeholder: '請輸入要交給 AI 處理的內容...' });
+    }
+    return {
+      subtitle: `${title} 客製化互動介面`,
+      submit_label: '執行 AI 生成',
+      output_title: 'AI 生成建議與結果',
+      fields,
+    };
+  }
+
+  router.post('/ai-hub/artifacts/generate', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `artifact-${Date.now()}`;
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'AI 互動工具';
+    const businessUnit = typeof body.business_unit === 'string' && body.business_unit.trim() ? body.business_unit.trim() : '裕隆集團總部';
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen3.8-27b';
+    const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : '';
+    const uiPrompt = typeof body.ui_prompt === 'string' ? body.ui_prompt : '';
+
+    const blueprintSystemPrompt = [
+      '只輸出純 JSON，不要任何說明或 Markdown 圍欄。格式：',
+      '{"subtitle":"副標題","submit_label":"按鈕字","output_title":"結果標題","fields":[{"id":"f1","label":"欄位名","type":"text|textarea|number|select|checkbox|radio|range|date","options":["A","B"],"min":0,"max":100}]}',
+    ].join('\n');
+
+    const userMessage = `工具：${title}\n需求：${uiPrompt || '標準輸入框與語氣下拉選單'} /no_think`;
+
+    let failReason = '';
+    try {
+      const callBlueprint = (targetModel: string, timeoutMs: number) =>
+        fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+          method: 'POST',
+          headers: getQwenHeaders(),
+          body: JSON.stringify({
+            model: targetModel,
+            messages: [
+              { role: 'system', content: blueprintSystemPrompt },
+              { role: 'user', content: userMessage },
+            ],
+            temperature: 0.1,
+            max_tokens: 1200,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+      let usedModel = model;
+      let resp: Response;
+      try {
+        resp = await callBlueprint(usedModel, usedModel === 'qwen3.8-27b' ? 30000 : 5000);
+      } catch (firstErr: any) {
+        if (usedModel !== 'qwen3.8-27b') {
+          resp = await callBlueprint('qwen3.8-27b', 30000);
+          usedModel = 'qwen3.8-27b';
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (!resp.ok && resp.status >= 500 && usedModel !== 'qwen3.8-27b') {
+        const retryResp = await callBlueprint('qwen3.8-27b', 30000);
+        if (retryResp.ok) {
+          resp = retryResp;
+          usedModel = 'qwen3.8-27b';
+        }
+      }
+
+      if (resp.ok) {
+        const json: any = await resp.json();
+        let raw = String(json?.choices?.[0]?.message?.content || '').trim();
+        raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+        raw = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+        const firstBrace = raw.indexOf('{');
+        const lastBrace = raw.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          const parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1));
+          const fieldList = Array.isArray(parsed?.fields) ? parsed.fields : Array.isArray(parsed) ? parsed : [];
+          if (fieldList.length > 0) {
+            const compiledHtml = compileBlueprintToHtml({
+              id,
+              title,
+              businessUnit,
+              model: 'qwen3.8-27b',
+              systemPrompt,
+              blueprint: { ...parsed, fields: fieldList },
+            });
+            return c.json({
+              success: true,
+              generatedBy: `${usedModel} (JSON Blueprint Compiler)`,
+              fieldCount: fieldList.length,
+              html_code: compiledHtml,
+              notice: `已由集團算力 ${usedModel} 依你的自然語言規劃解析出 ${fieldList.length} 個客製欄位並編譯完成單檔 HTML Canvas。`,
+            });
+          }
+        }
+        failReason = '模型回傳 JSON 結構不完整';
+      } else {
+        failReason = `閘道回傳 HTTP ${resp.status}`;
+      }
+    } catch (e: any) {
+      failReason = e?.name === 'TimeoutError' ? '模型解析超過 30 秒，已由本地語意編譯器接手' : (e?.message || '連線異常');
+    }
+
+    // Smart deterministic Chinese natural-language blueprint compiler (always honors user's custom fields!)
+    const localBlueprint = parseUiPromptToBlueprint(title, uiPrompt);
+    const compiledLocalHtml = compileBlueprintToHtml({
+      id,
+      title,
+      businessUnit,
+      model: 'qwen3.8-27b',
+      systemPrompt,
+      blueprint: localBlueprint,
+    });
+
+    return c.json({
+      success: true,
+      generatedBy: 'smart-blueprint-compiler',
+      fieldCount: localBlueprint.fields.length,
+      html_code: compiledLocalHtml,
+      notice: `已透過智慧語意藍圖編譯器依你的規劃產出 ${localBlueprint.fields.length} 個客製欄位（備註：${failReason}）。右側已可立即互動並呼叫 Qwen 3.8 推論。`,
+    });
+  });
+
+  // =========================================================================
+  // 10. Enterprise MCP / OpenAPI Action Gateway (Bridging Copilot/Gemini <-> NocoBase 2)
+  // =========================================================================
+  const NB2_API_BASE = process.env.NB2_API_BASE || 'http://localhost:13001/api';
+  let cachedNb2Token = '';
+
+  async function getNb2Token(forceRefresh = false): Promise<string> {
+    if (cachedNb2Token && !forceRefresh) return cachedNb2Token;
+    const res = await fetch(`${NB2_API_BASE}/auth:signIn`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Authenticator': 'basic' },
+      body: JSON.stringify({
+        account: process.env.NB2_ADMIN_EMAIL || 'admin@nocobase.com',
+        password: process.env.NB2_ADMIN_PASSWORD || 'admin123',
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error(`無法登入 NocoBase 2 (${res.status})`);
+    const json: any = await res.json();
+    cachedNb2Token = json?.data?.token || '';
+    if (!cachedNb2Token) throw new Error('NocoBase 2 未回傳存取憑證');
+    return cachedNb2Token;
+  }
+
+  async function nb2Request(pathSuffix: string, options: RequestInit = {}) {
+    let token = await getNb2Token(false);
+    let res = await fetch(`${NB2_API_BASE}${pathSuffix}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        ...(options.headers || {}),
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.status === 401) {
+      token = await getNb2Token(true);
+      res = await fetch(`${NB2_API_BASE}${pathSuffix}`, {
+        ...options,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(options.headers || {}),
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+    }
+    const json: any = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, json };
+  }
+
+  async function executeActionWorkOrder(
+    input: {
+      bu_code: string;
+      request_text: string;
+      amount?: number;
+      extra_fields?: Record<string, any> | string;
+      source_channel?: string;
+    },
+    userCtx: { email: string; role: string; bu: string },
+  ) {
+    const trace: Array<{ step: string; status: 'ok' | 'blocked' | 'warn'; detail: string }> = [];
+    const targetBu = String(input.bu_code || '').trim();
+    const reqText = String(input.request_text || '').trim();
+    const amount = Number(input.amount || 0);
+    const sourceChannel = String(input.source_channel || 'M365 Copilot');
+
+    // Step 1: OAuth / User Identity Pass-through RBAC Guard (Anti Confused-Deputy)
+    const isAdmin = userCtx.role === 'group-admin';
+    if (!isAdmin && userCtx.bu !== targetBu) {
+      trace.push({
+        step: '1. 使用者身分透傳與越權攔截',
+        status: 'blocked',
+        detail: `拒絕存取：發起員工 ${userCtx.email}（歸屬 ${userCtx.bu} / 角色 ${userCtx.role}）無權呼叫事業體 ${targetBu} 之 Action。`,
+      });
+      return {
+        ok: false,
+        httpStatus: 403,
+        error: `越權攔截：員工 ${userCtx.email}（${userCtx.bu}）不可存取 ${targetBu} 資源`,
+        trace,
+      };
+    }
+    trace.push({
+      step: '1. 使用者身分透傳與越權攔截',
+      status: 'ok',
+      detail: `身分驗證通過：${userCtx.email}（角色：${userCtx.role}，歸屬：${userCtx.bu}）`,
+    });
+
+    // Step 2: Live read subsidiary Config Table from NocoBase 2
+    const cfgRes = await nb2Request('/yulon_bu_config:list?paginate=false');
+    const allConfigs: any[] = cfgRes.json?.data || [];
+    const buConfig = allConfigs.find((c) => c.bu_code === targetBu);
+    if (!buConfig) {
+      trace.push({
+        step: '2. 讀取 NocoBase 2 參數設定表',
+        status: 'blocked',
+        detail: `在 NocoBase 2 yulon_bu_config 找不到事業體代碼：${targetBu}`,
+      });
+      return { ok: false, httpStatus: 404, error: `找不到事業體參數設定：${targetBu}`, trace };
+    }
+    const threshold = Number(buConfig.approval_threshold || 0);
+    const needsApproval = amount > threshold;
+    const approvalStatus = needsApproval
+      ? `需主管審批（金額 ${amount.toLocaleString()} 超過門檻 ${threshold.toLocaleString()}）`
+      : `自動核准（金額 ${amount.toLocaleString()} 於門檻 ${threshold.toLocaleString()} 內）`;
+
+    trace.push({
+      step: '2. 讀取 NocoBase 2 參數設定表',
+      status: 'ok',
+      detail: `已動態載入 ${buConfig.bu_name}（部門 ${buConfig.dept_code}，審批門檻 ${threshold.toLocaleString()}，通知 ${buConfig.notify_email}）`,
+    });
+
+    // Step 3: Call Qwen 3.8 with subsidiary's dynamic AI Prompt
+    const extraStr =
+      typeof input.extra_fields === 'string'
+        ? input.extra_fields
+        : JSON.stringify(input.extra_fields || {});
+
+    let aiReply = '';
+    let usedModel = buConfig.default_model || 'qwen3.8-27b';
+    try {
+      const callLlm = (m: string) =>
+        fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+          method: 'POST',
+          headers: getQwenHeaders(),
+          body: JSON.stringify({
+            model: m,
+            messages: [
+              { role: 'system', content: buConfig.ai_prompt || '你是集團專業業務助理，請以繁體中文回覆。' },
+              {
+                role: 'user',
+                content: `事業體：${buConfig.bu_name}\n申請金額：${amount}\n審批判定：${approvalStatus}\n差異化擴充欄位：${extraStr}\n需求說明：\n${reqText}`,
+              },
+            ],
+            temperature: 0.5,
+          }),
+          signal: AbortSignal.timeout(20000),
+        });
+
+      let resp = await callLlm(usedModel);
+      if (!resp.ok && resp.status >= 500 && usedModel !== 'qwen3.8-27b') {
+        const retry = await callLlm('qwen3.8-27b');
+        if (retry.ok) {
+          resp = retry;
+          usedModel = 'qwen3.8-27b';
+        }
+      }
+      if (resp.ok) {
+        const j: any = await resp.json();
+        aiReply = String(j?.choices?.[0]?.message?.content || '').trim();
+        trace.push({
+          step: '3. 呼叫集團算力推論',
+          status: 'ok',
+          detail: `模型 ${usedModel} 依 ${buConfig.bu_name} 專屬 Prompt 完成建議產出`,
+        });
+      } else {
+        aiReply = `（模型閘道回傳 HTTP ${resp.status}，已依參數規則完成工單建檔）`;
+        trace.push({
+          step: '3. 呼叫集團算力推論',
+          status: 'warn',
+          detail: `模型回傳 HTTP ${resp.status}，已改採規則引擎模式繼續寫入工單`,
+        });
+      }
+    } catch (e: any) {
+      aiReply = `（無法連通內網模型閘道，已依參數規則完成工單建檔）`;
+      trace.push({
+        step: '3. 呼叫集團算力推論',
+        status: 'warn',
+        detail: `模型連線異常（${e.message || 'timeout'}），已降級為純規則寫入`,
+      });
+    }
+
+    // Step 4: Write Work Order back to NocoBase 2 Action Layer
+    const ticketNo = `WO-${targetBu.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+    const writeRes = await nb2Request('/yulon_ai_work_orders:create', {
+      method: 'POST',
+      body: JSON.stringify({
+        ticket_no: ticketNo,
+        bu_code: targetBu,
+        bu_name: buConfig.bu_name,
+        source_channel: sourceChannel,
+        requester_email: userCtx.email,
+        requester_role: userCtx.role,
+        amount,
+        approval_status: approvalStatus,
+        notify_target: buConfig.notify_email,
+        request_text: reqText,
+        ai_response: aiReply,
+        extra_fields: extraStr,
+      }),
+    });
+
+    if (!writeRes.ok) {
+      trace.push({
+        step: '4. 寫入 NocoBase 2 執行底座',
+        status: 'blocked',
+        detail: `寫入失敗 (HTTP ${writeRes.status})`,
+      });
+      return { ok: false, httpStatus: 502, error: '寫入 NocoBase 2 工單失敗', trace };
+    }
+
+    trace.push({
+      step: '4. 寫入 NocoBase 2 執行底座',
+      status: 'ok',
+      detail: `已正式寫入 NocoBase 2 yulon_ai_work_orders（工單編號：${ticketNo}）`,
+    });
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      ticket: writeRes.json?.data,
+      configUsed: {
+        bu_code: buConfig.bu_code,
+        bu_name: buConfig.bu_name,
+        dept_code: buConfig.dept_code,
+        approval_threshold: threshold,
+        notify_email: buConfig.notify_email,
+      },
+      modelUsed: usedModel,
+      trace,
+    };
+  }
+
+  const MCP_TOOLS_MANIFEST = [
+    {
+      name: 'get_bu_config',
+      description: '從 NocoBase 2 子公司參數設定表即時讀取指定事業體的審批門檻、通知對象、部門代碼與專屬 AI Prompt。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          bu_code: {
+            type: 'string',
+            enum: ['carplus', 'yulon-energy', 'tac'],
+            description: '事業體代碼（carplus 格上租車、yulon-energy 裕電俥電、tac 裕融企業）',
+          },
+        },
+        required: ['bu_code'],
+      },
+    },
+    {
+      name: 'get_standard_prompt',
+      description: '依固定資產編號（asset_code）從 NocoBase 2 集團標準提示詞庫即時拉取最新核准之提示詞指令與適用模型。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          asset_code: {
+            type: 'string',
+            description: '提示詞固定資產編號（例如 pmt-001）',
+          },
+        },
+        required: ['asset_code'],
+      },
+    },
+    {
+      name: 'execute_ai_work_order',
+      description: '代表已驗證員工身分執行跨系統 AI 工單派發：檢查權限、讀取 NocoBase 2 子公司參數表、呼叫集團 Qwen 模型產出建議並寫入 NocoBase 2 工單底座。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          bu_code: { type: 'string', enum: ['carplus', 'yulon-energy', 'tac'] },
+          request_text: { type: 'string', description: '業務需求或事件描述' },
+          amount: { type: 'number', description: '申請或估價金額（將與子公司審批門檻自動比對）' },
+          extra_fields: { type: 'object', description: '子公司差異化擴充欄位（如車牌、站點代碼、徵審案號）' },
+          source_channel: { type: 'string', description: '呼叫來源（M365 Copilot / Gemini Enterprise / MCP Client）' },
+        },
+        required: ['bu_code', 'request_text'],
+      },
+    },
+  ];
+
+  // OpenAPI 3.1 Spec for M365 Copilot & Google Gemini Enterprise registration
+  router.get('/gateway/openapi.json', (c) => {
+    return c.json({
+      openapi: '3.1.0',
+      info: {
+        title: 'Yulon Group NocoBase Action Layer Gateway',
+        version: '1.0.0',
+        description:
+          '裕隆集團統一對外 Action Gateway：供 M365 Copilot Declarative Agent 與 Google Gemini Enterprise Extensions 註冊使用，內建使用者身分透傳驗證、動態讀取 NocoBase 2 參數設定表並寫入工單底座。',
+      },
+      servers: [{ url: 'http://localhost:13000/main/api' }],
+      paths: {
+        '/ai-hub/prompts/{code}': {
+          get: {
+            operationId: 'getStandardPrompt',
+            summary: '依固定資產編號從 NocoBase 2 即時拉取集團標準提示詞',
+            parameters: [
+              {
+                name: 'code',
+                in: 'path',
+                required: true,
+                schema: { type: 'string' },
+                description: '提示詞固定資產編號（例如 pmt-001）',
+              },
+            ],
+            responses: {
+              '200': { description: '回傳最新核准之提示詞與適用模型' },
+              '404': { description: '找不到指定提示詞編號' },
+            },
+          },
+        },
+        '/gateway/actions/work-order': {
+          post: {
+            operationId: 'executeAiWorkOrder',
+            summary: '依子公司參數表執行 AI 工單建立與審批判定',
+            parameters: [
+              { name: 'X-User-Email', in: 'header', required: true, schema: { type: 'string' } },
+              { name: 'X-User-Role', in: 'header', required: true, schema: { type: 'string', enum: ['bu-user', 'group-admin'] } },
+              { name: 'X-User-BU', in: 'header', required: true, schema: { type: 'string' } },
+            ],
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: MCP_TOOLS_MANIFEST[1].inputSchema,
+                },
+              },
+            },
+            responses: {
+              '200': { description: '工單建立成功並回傳 4 步驟執行軌跡' },
+              '403': { description: '跨事業體越權存取已攔截' },
+            },
+          },
+        },
+      },
+    });
+  });
+
+  router.get('/gateway/mcp/tools', (c) => {
+    return c.json({ protocol: 'MCP-JSON-RPC-2.0', endpoint: '/main/api/gateway/mcp', tools: MCP_TOOLS_MANIFEST });
+  });
+
+  // Standard MCP JSON-RPC 2.0 endpoint
+  router.post('/gateway/mcp', async (c) => {
+    const rpc: any = await c.req.json().catch(() => ({}));
+    const id = rpc.id ?? null;
+    const method = rpc.method;
+    const userCtx = {
+      email: c.req.header('x-user-email') || 'anonymous@yulon-group.com',
+      role: c.req.header('x-user-role') || 'bu-user',
+      bu: c.req.header('x-user-bu') || '',
+    };
+
+    if (method === 'initialize') {
+      return c.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2024-11-05',
+          serverInfo: { name: 'yulon-nocobase-mcp-gateway', version: '1.0.0' },
+          capabilities: { tools: {} },
+        },
+      });
+    }
+
+    if (method === 'tools/list') {
+      return c.json({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS_MANIFEST } });
+    }
+
+    if (method === 'tools/call') {
+      const toolName = rpc.params?.name;
+      const args = rpc.params?.arguments || {};
+
+      if (toolName === 'get_bu_config') {
+        const targetBu = String(args.bu_code || '');
+        if (userCtx.role !== 'group-admin' && userCtx.bu !== targetBu) {
+          return c.json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32003, message: `越權攔截：${userCtx.email} 不可讀取 ${targetBu} 參數表` },
+          }, 403);
+        }
+        const cfgRes = await nb2Request('/yulon_bu_config:list?paginate=false');
+        const found = (cfgRes.json?.data || []).find((x: any) => x.bu_code === targetBu);
+        return c.json({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(found || null, null, 2) }] },
+        });
+      }
+
+      if (toolName === 'get_standard_prompt') {
+        const assetCode = String(args.asset_code || '').trim();
+        if (!assetCode) {
+          return c.json({ jsonrpc: '2.0', id, error: { code: -32602, message: '請提供 asset_code（例如 pmt-001）' } }, 400);
+        }
+        const pRes = await nb2Request('/yulon_ai_prompts:list?paginate=false');
+        const found = (pRes.json?.data || []).find(
+          (x: any) => String(x.asset_code || '') === assetCode || String(x.id) === assetCode,
+        );
+        if (!found) {
+          return c.json({ jsonrpc: '2.0', id, error: { code: -32004, message: `找不到提示詞編號：${assetCode}` } }, 404);
+        }
+        return c.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    asset_code: found.asset_code,
+                    name: found.name,
+                    business_unit: found.business_unit,
+                    model_target: found.model_target,
+                    system_prompt: found.system_prompt,
+                    template_body: found.template_body,
+                    variables: found.variables,
+                    status: found.status,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          },
+        });
+      }
+
+      if (toolName === 'execute_ai_work_order') {
+        const result = await executeActionWorkOrder(args, userCtx);
+        if (!result.ok) {
+          return c.json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: result.httpStatus === 403 ? -32003 : -32000, message: result.error, data: result },
+          }, result.httpStatus as any);
+        }
+        return c.json({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+        });
+      }
+
+      return c.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }, 404);
+    }
+
+    return c.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } }, 400);
+  });
+
+  // REST Action Endpoint (OpenAPI 3.1 target — enforces verified session identity)
+  router.post('/gateway/actions/work-order', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const body = await c.req.json().catch(() => ({}));
+    const userCtx = {
+      email: user.email,
+      role: user.role === 'group-admin' ? 'group-admin' : 'bu-user',
+      bu: user.bu_code,
+    };
+    const result = await executeActionWorkOrder(body, userCtx);
+    return c.json(result, result.httpStatus as any);
+  });
+
+  // Live mirrors of NocoBase 2 Config Table & Work Orders for the Demo Console
+  router.get('/gateway/nb2-configs', async (c) => {
+    try {
+      const res = await nb2Request('/yulon_bu_config:list?paginate=false');
+      return c.json({ data: res.json?.data || [] });
+    } catch (e: any) {
+      return c.json({ error: e.message, data: [] }, 502);
+    }
+  });
+
+  router.get('/gateway/nb2-work-orders', async (c) => {
+    try {
+      const res = await nb2Request('/yulon_ai_work_orders:list?pageSize=15&sort[]=-id');
+      return c.json({ data: res.json?.data || [] });
+    } catch (e: any) {
+      return c.json({ error: e.message, data: [] }, 502);
+    }
+  });
+
+  // 11. Yulon Group AI App Marketplace Portal (Embedded as NocoBase 2 Homepage)
+  router.get('/ai-hub/marketplace/render', async (c) => {
+    const authUser = resolveAuthUser(c);
+    const db = getDb();
+    let publishedArtifacts: any[] = [];
+    let privateArtifacts: any[] = [];
+    let promptCount = 0;
+    let skillCount = 0;
+    let kbCount = 0;
+    try {
+      ensureArtifactsTable(db);
+      publishedArtifacts = db
+        .prepare("SELECT id, title, description, business_unit, model, owner_email, daily_quota, daily_calls, expires_at FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility = 'public') ORDER BY updated_at DESC")
+        .all();
+      if (authUser) {
+        privateArtifacts = db
+          .prepare("SELECT id, title, description, business_unit, model, owner_email FROM ai_web_artifacts WHERE visibility = 'private' AND owner_email = ? ORDER BY updated_at DESC")
+          .all(authUser.email);
+      }
+      promptCount = (db.prepare('SELECT count(*) as c FROM ai_prompts').get() as { c: number }).c;
+      skillCount = (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
+      kbCount = (db.prepare('SELECT count(*) as c FROM ai_knowledge_bases').get() as { c: number }).c;
+    } finally {
+      db.close();
+    }
+
+    let nb2WorkOrders = 0;
+    let nb2Configs: any[] = [];
+    try {
+      const [ordRes, cfgRes, prmRes] = await Promise.all([
+        nb2Request('/yulon_ai_work_orders:list?pageSize=50'),
+        nb2Request('/yulon_bu_config:list?paginate=false'),
+        nb2Request('/yulon_ai_prompts:list?paginate=false'),
+      ]);
+      nb2WorkOrders = (ordRes.json?.data || []).length;
+      nb2Configs = cfgRes.json?.data || [];
+      if (prmRes.ok && Array.isArray(prmRes.json?.data)) {
+        promptCount = prmRes.json.data.filter((r: any) => r.name || r.asset_code).length;
+      }
+    } catch {
+      // keep fallback
+    }
+
+    const apps = [
+      ...publishedArtifacts.map((a) => ({
+        id: a.id,
+        title: a.title,
+        bu: a.business_unit || '裕隆集團總部',
+        desc: a.description || '已通過審核發佈之部門專屬 AI 互動工具。',
+        url: `http://localhost:13000/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
+      })),
+      {
+        id: 'group-ai-knowledge-rag',
+        title: '集團知識庫中心',
+        bu: '裕隆集團總部',
+        desc: '集中檢索各事業體標準規範與作業手冊，提供附來源依據之精準問答。',
+        url: 'http://localhost:13000/main/ai-knowledge',
+      },
+      {
+        id: 'mcp-copilot-gateway',
+        title: '企業 AI 整合閘道',
+        bu: '裕隆集團總部',
+        desc: '整合 M365 Copilot 與 Google Gemini Enterprise，依員工權限安全派發跨部門工單。',
+        url: 'http://localhost:13000/main/ai-gateway',
+      },
+      {
+        id: 'group-ai-asset-hub',
+        title: '集團 AI 資產全景',
+        bu: '裕隆集團總部',
+        desc: '跨事業體檢索標準提示詞、共用技能、知識庫與合規審查進度。',
+        url: 'http://localhost:13000/main/ai-hub',
+      },
+    ];
+
+    const configSummaryText = nb2Configs
+      .map((x) => `${x.bu_name}：部門 ${x.dept_code}、審批門檻 ${x.approval_threshold}、通知 ${x.notify_email}`)
+      .join('\\n');
+
+    const advisorSystemPrompt =
+      '你是裕隆集團 AI 應用市集的專屬助理「裕隆 AI 資產顧問」，請全程以簡潔專業的繁體中文回答，禁止使用任何 Emoji。\\n' +
+      `目前市集已發佈 ${apps.length} 個可用 AI 應用（含 ${apps.map((a) => a.title).join('、')}）。\\n` +
+      `目前各事業體參數規範如下：\\n${configSummaryText || '格上租車門檻 30000、裕電俥電門檻 50000、裕融企業門檻 100000'}`;
+
+    const totalAssets = promptCount + skillCount + kbCount;
+
+    const html = `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>裕隆集團 AI 應用市集</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 px-5 py-6" spellcheck="false" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-7xl mx-auto space-y-6">
+    <!-- Clean Executive Header (Single Brand Red Primary Action) -->
+    <div class="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-4">
+      <div>
+        <h1 class="text-xl font-bold text-slate-900 tracking-tight">裕隆集團 AI 應用市集</h1>
+        <p class="text-xs text-slate-500 mt-1">選取已核准的部門 AI 工具立即使用，或透過建置中心快速發佈新應用。</p>
+      </div>
+      <a href="http://localhost:13000/main/ai-studio" target="_blank" rel="noreferrer" class="bg-[#D5001C] hover:bg-[#B00017] text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors">
+        + 建立 AI 工具
+      </a>
+    </div>
+
+    <!-- Minimal 4 KPI Strip (Clean Divider, Zero Nested Boxes) -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
+        <div class="text-[11px] text-slate-500">已發佈共享應用</div>
+        <div class="text-2xl font-bold font-mono text-slate-900 mt-1">${apps.length}</div>
+      </div>
+      <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
+        <div class="text-[11px] text-slate-500">集團標準資產</div>
+        <div class="text-2xl font-bold font-mono text-slate-900 mt-1">${totalAssets}</div>
+      </div>
+      <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
+        <div class="text-[11px] text-slate-500">累計自動化執行工單</div>
+        <div class="text-2xl font-bold font-mono text-slate-900 mt-1">${nb2WorkOrders}</div>
+      </div>
+      <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
+        <div class="text-[11px] text-slate-500">集團專屬算力</div>
+        <div class="text-sm font-semibold text-emerald-700 mt-2.5 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>內網服務正常運作中</div>
+      </div>
+    </div>
+
+    <!-- Main Split: Left 8 Cols App Cards + Right 4 Cols AI Advisor -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div class="lg:col-span-8 space-y-4">
+        <!-- Scope Toggle + Lightweight Filter Bar -->
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5" id="bu-filters">
+            <button data-bu="all" class="bu-btn bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md font-medium">全部</button>
+            <button data-bu="格上租車" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">格上租車</button>
+            <button data-bu="裕電俥電" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕電俥電</button>
+            <button data-bu="裕融企業" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕融企業</button>
+            <button data-bu="裕日車" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕日車</button>
+            <button data-bu="裕隆集團總部" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">集團共用</button>
+            <button data-bu="__private__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md border border-slate-200">我的私有工具（${privateArtifacts.length}）</button>
+          </div>
+          <input id="search-input" type="text" placeholder="搜尋應用..." class="text-xs border border-slate-200 bg-white rounded-md px-3 py-1.5 w-44 focus:outline-none focus:border-slate-400" />
+        </div>
+
+        <div id="cards-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- Right 4 Cols: Clean AI Advisor -->
+      <div class="lg:col-span-4 bg-white border border-slate-200/80 rounded-xl overflow-hidden flex flex-col h-[520px]">
+        <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+          <div class="text-xs font-bold text-slate-900">裕隆 AI 資產顧問</div>
+          <span class="text-[11px] text-emerald-700 flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block"></span>線上服務</span>
+        </div>
+
+        <div id="chat-log" class="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/50 text-xs">
+          <div class="text-slate-700 leading-relaxed">
+            你可以直接詢問目前市集有哪些工具、比較各事業體的審批門檻，或請我協助草擬部門提示詞。
+          </div>
+          <div class="space-y-1.5 pt-1">
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">比較格上租車、裕電俥電、裕融企業的審批門檻</button>
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">摘要目前市集已發佈的 AI 應用與適用對象</button>
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">幫裕日車營業課草擬新車交車關懷話術提示詞</button>
+          </div>
+        </div>
+
+        <div class="p-3 bg-white border-t border-slate-100 flex gap-2">
+          <input id="chat-input" type="text" placeholder="輸入問題..." class="flex-1 text-xs border border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:border-slate-400" />
+          <button id="chat-send" type="button" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-2 rounded-lg shrink-0">送出</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const APPS = ${JSON.stringify(apps)};
+    const PRIVATE_APPS = ${JSON.stringify(
+      privateArtifacts.map((a) => ({
+        id: a.id,
+        title: a.title,
+        bu: `${a.business_unit || '個人'}・個人私有`,
+        desc: a.description || '個人專用 AI 工具，免審核即可直接使用。',
+        url: `http://localhost:13000/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
+      })),
+    )};
+    const IS_LOGGED_IN = ${JSON.stringify(Boolean(authUser))};
+    const ADVISOR_PROMPT = ${JSON.stringify(advisorSystemPrompt)};
+    let currentBu = 'all';
+
+    function renderCards() {
+      const q = (document.getElementById('search-input').value || '').trim().toLowerCase();
+      const grid = document.getElementById('cards-grid');
+      if (currentBu === '__private__') {
+        if (!IS_LOGGED_IN) {
+          grid.innerHTML = '<div class="col-span-2 bg-white border border-slate-200 rounded-xl p-6 text-center space-y-2"><div class="text-xs font-semibold text-slate-800">登入企業帳號以檢視個人私有工具</div><div class="text-[11px] text-slate-500">個人私有工具僅建立者本人可見，不公開於集團市集。</div><a href="http://localhost:13000/main/ai-studio" target="_blank" rel="noreferrer" class="inline-block mt-2 bg-slate-900 hover:bg-slate-800 text-white text-xs px-3.5 py-1.5 rounded-md">前往登入與建立</a></div>';
+          return;
+        }
+        const filteredPriv = PRIVATE_APPS.filter(a => !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q));
+        grid.innerHTML = filteredPriv.map(a => \`
+          <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-colors">
+            <div class="space-y-2">
+              <div class="text-[11px] text-slate-500">\${a.bu}</div>
+              <h2 class="text-sm font-bold text-slate-900">\${a.title}</h2>
+              <p class="text-xs text-slate-600 leading-relaxed">\${a.desc}</p>
+            </div>
+            <div class="pt-4 mt-3 border-t border-slate-100 flex justify-end">
+              <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md transition-colors">
+                開啟私有工具
+              </a>
+            </div>
+          </div>
+        \`).join('') || '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">尚無個人私有工具，可點右上角「+ 建立 AI 工具」建立個人專用工具。</div>';
+        return;
+      }
+
+      const filtered = APPS.filter(a => {
+        const matchBu = currentBu === 'all' || a.bu === currentBu;
+        const matchQ = !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.bu.toLowerCase().includes(q);
+        return matchBu && matchQ;
+      });
+
+      const cardsHtml = filtered.map(a => \`
+        <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-colors">
+          <div class="space-y-2">
+            <div class="text-[11px] text-slate-500">\${a.bu}</div>
+            <h2 class="text-sm font-bold text-slate-900">\${a.title}</h2>
+            <p class="text-xs text-slate-600 leading-relaxed">\${a.desc}</p>
+          </div>
+          <div class="pt-4 mt-3 border-t border-slate-100 flex justify-end">
+            <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md transition-colors">
+              開啟工具
+            </a>
+          </div>
+        </div>
+      \`).join('');
+
+      grid.innerHTML = cardsHtml || '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">此事業體目前尚無對應應用</div>';
+    }
+
+    document.querySelectorAll('.bu-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        currentBu = btn.getAttribute('data-bu') || 'all';
+        document.querySelectorAll('.bu-btn').forEach(b => {
+          b.className = 'bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md';
+        });
+        btn.className = 'bu-btn bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md font-medium';
+        renderCards();
+      });
+    });
+    document.getElementById('search-input').addEventListener('input', renderCards);
+    renderCards();
+
+    const chatLog = document.getElementById('chat-log');
+    const chatInput = document.getElementById('chat-input');
+    const chatSend = document.getElementById('chat-send');
+
+    function appendMsg(text, isUser) {
+      const div = document.createElement('div');
+      div.className = isUser
+        ? 'bg-slate-900 text-white rounded-lg p-2.5 ml-6 whitespace-pre-wrap leading-relaxed'
+        : 'bg-white border border-slate-200 text-slate-800 rounded-lg p-2.5 mr-4 whitespace-pre-wrap leading-relaxed';
+      div.textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+      return div;
+    }
+
+    async function sendChat(text) {
+      const q = (text || chatInput.value || '').trim();
+      if (!q) return;
+      chatInput.value = '';
+      appendMsg(q, true);
+      const pending = appendMsg('裕隆 AI 資產顧問思考中...', false);
+      chatSend.disabled = true;
+
+      try {
+        const res = await fetch('http://localhost:13000/main/api/ai-hub/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'qwen3.8-27b',
+            systemPrompt: ADVISOR_PROMPT,
+            prompt: q
+          })
+        });
+        const j = await res.json();
+        pending.textContent = j.success && j.reply ? j.reply : (j.detail || j.error || '呼叫失敗');
+      } catch (e) {
+        pending.textContent = '連線異常：' + (e.message || e);
+      } finally {
+        chatSend.disabled = false;
+      }
+    }
+
+    chatSend.addEventListener('click', () => sendChat());
+    chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendChat(); });
+    document.querySelectorAll('.quick-q').forEach(btn => {
+      btn.addEventListener('click', () => sendChat(btn.textContent));
+    });
+  </script>
+</body>
+</html>`;
+
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.html(html);
+  });
+
+  // 12. Context-Aware AI Employee Quick-Trigger Bar (Mounted inside NocoBase 2 Business Table Pages)
+  router.get('/ai-hub/ai-employee-bar', async (c) => {
+    const empKey = c.req.query('employee') || 'yulon-advisor';
+    const collection = c.req.query('collection') || 'yulon_bu_config';
+
+    const PRESETS: Record<string, { name: string; role: string; system: string; quick: string[] }> = {
+      'yulon-prompt-auditor': {
+        name: '提示詞品管與合規顧問',
+        role: '專責「1. 集團標準提示詞庫」品質與個資紅線檢核',
+        system: '你是裕隆集團提示詞品管與合規顧問，全程使用繁體中文且不使用 Emoji。請依據提供的資料表紀錄，具體指出提示詞變數缺漏、幻覺風險或合規改善建議。',
+        quick: [
+          '審查目前所有提示詞的完整性與潛在幻覺風險',
+          '列出調用次數最高的前 3 筆提示詞並提出優化建議',
+          '檢查現有提示詞是否可能觸及個資或法遵紅線',
+        ],
+      },
+      'yulon-roi-analyst': {
+        name: '集團 AI 效益與評測分析師',
+        role: '專責「4. AI 專案案例與 ROI」高階呈報摘要',
+        system: '你是裕隆集團 AI 效益與評測分析師，全程使用繁體中文且不使用 Emoji。請依據提供的專案案例資料，輸出具備量化指標與商業價值的長官簡報摘要。',
+        quick: [
+          '彙整各事業體 AI 專案的 ROI 成果（適合向上呈報）',
+          '找出推進進度最快與最具複製價值的 2 個標竿案例',
+          '依現有案例整理下一季集團 AI 推廣優先順序建議',
+        ],
+      },
+      'yulon-advisor': {
+        name: '裕隆 AI 資產顧問',
+        role: '專責「8. 子公司參數設定表」跨公司規則比對',
+        system: '你是裕隆集團 AI 資產顧問，全程使用繁體中文且不使用 Emoji。請依據提供的子公司參數設定表，精準比對各公司審批門檻、通知窗口、部門代碼與專屬 Prompt 差異。',
+        quick: [
+          '以表格比對格上、裕電、裕融的審批門檻與通知對象',
+          '檢查各公司專屬 AI Prompt 是否有語氣或紅線遺漏',
+          '建議新加入事業體（如裕日車）的標準參數設定範本',
+        ],
+      },
+      'yulon-ticket-analyst': {
+        name: '工單摘要與回覆助理',
+        role: '專責「9. AI 執行工單底座」異常盤點與回覆草擬',
+        system: '你是裕隆集團工單摘要與回覆助理，全程使用繁體中文且不使用 Emoji。請依據提供的工單執行紀錄，摘要超標待審批工單、分析來源入口分布並起草正式對外回覆。',
+        quick: [
+          '盤點所有「需主管審批」的超標工單並列出通知對象',
+          '依最新一筆工單內容，起草一份可直接寄給客戶的正式回覆',
+          '統計目前各呼叫來源（Copilot / Gemini / MCP）的工單分布',
+        ],
+      },
+    };
+
+    const cfg = PRESETS[empKey] || PRESETS['yulon-advisor'];
+    let rows: any[] = [];
+    try {
+      const r = await nb2Request(`/${encodeURIComponent(collection)}:list?pageSize=20&sort[]=-id`);
+      rows = r.json?.data || [];
+    } catch {
+      rows = [];
+    }
+
+    const compactContext = JSON.stringify(rows).slice(0, 6000);
+    const fullSystem = `${cfg.system}\n\n以下是目前 NocoBase 2 資料表「${collection}」的即時資料（共 ${rows.length} 筆）：\n${compactContext}`;
+
+    const html = `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-white text-slate-800 px-3 py-2" spellcheck="false" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="space-y-2">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block"></span>
+        <span class="text-xs font-bold text-slate-900">${cfg.name}</span>
+        <span class="text-[11px] text-slate-400">已連動本表 ${rows.length} 筆資料</span>
+      </div>
+      <div class="flex flex-wrap gap-1.5">
+        ${cfg.quick
+          .map(
+            (q) =>
+              `<button type="button" class="quick-btn text-[11px] bg-slate-50 hover:bg-slate-100 text-slate-700 px-2.5 py-1 rounded-md transition-colors">${q}</button>`,
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div class="flex gap-2">
+      <input id="q-input" type="text" placeholder="請「${cfg.name}」依下方資料進行摘要、比對或草擬回覆..." class="flex-1 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 focus:outline-none focus:bg-white focus:border-slate-400" />
+      <button id="q-send" type="button" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-lg shrink-0">分析</button>
+    </div>
+
+    <div id="ans-box" class="hidden bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 text-xs text-slate-800 whitespace-pre-wrap leading-relaxed max-h-[140px] overflow-y-auto"></div>
+  </div>
+
+  <script>
+    const SYS = ${JSON.stringify(fullSystem)};
+    const input = document.getElementById('q-input');
+    const sendBtn = document.getElementById('q-send');
+    const ansBox = document.getElementById('ans-box');
+
+    async function ask(text) {
+      const q = (text || input.value || '').trim();
+      if (!q) return;
+      input.value = q;
+      ansBox.classList.remove('hidden');
+      ansBox.textContent = 'AI 員工正在讀取本表即時資料並進行推論，請稍候...';
+      sendBtn.disabled = true;
+      try {
+        const r = await fetch('http://localhost:13000/main/api/ai-hub/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'qwen3.8-27b', systemPrompt: SYS, prompt: q })
+        });
+        const j = await r.json();
+        ansBox.textContent = j.success && j.reply ? j.reply : (j.detail || j.error || '呼叫失敗');
+      } catch (e) {
+        ansBox.textContent = '連線異常：' + (e.message || e);
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+
+    sendBtn.addEventListener('click', () => ask());
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') ask(); });
+    document.querySelectorAll('.quick-btn').forEach(b => b.addEventListener('click', () => ask(b.textContent)));
+  </script>
+</body>
+</html>`;
+
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.html(html);
+  });
+
+  // =========================================================================
+  // 13. Enterprise Knowledge Base & Document Chunking / Hybrid RAG Engine
+  // =========================================================================
+  function ensureKbTables(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_kb_documents (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        business_unit TEXT NOT NULL DEFAULT '裕隆集團總部',
+        category TEXT DEFAULT '部門 SOP',
+        content TEXT NOT NULL,
+        chunk_count INTEGER DEFAULT 0,
+        owner_email TEXT DEFAULT 'admin@yulon-group.com',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ai_kb_chunks (
+        id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL,
+        business_unit TEXT NOT NULL,
+        doc_title TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        chunk_text TEXT NOT NULL
+      );
+    `);
+
+    const count = (db.prepare('SELECT count(*) as c FROM ai_kb_documents').get() as { c: number }).c;
+    if (count === 0) {
+      const now = new Date().toISOString();
+      const seedDocs = [
+        {
+          id: 'kb-carplus-sop',
+          title: '格上租車客訴退費處理規範.md',
+          business_unit: '格上租車',
+          category: '客服 SOP',
+          content:
+            '第一條（情緒安撫原則）：接獲客戶反映車輛異味、清潔不佳或設備故障時，第一線專員須於 30 分鐘內致電致歉並啟動同級車輛免費更換流程。\n\n' +
+            '第二條（退費審批紅線）：客服人員嚴禁於電話中口頭承諾現金全額退費。若涉及租金折讓或退費爭議，金額 30,000 元以內由課級主管核定；超過 30,000 元須於 2 個工作天內由專員核對帳單後送交客服部長簽核。\n\n' +
+            '第三條（對外聯絡窗口）：所有正式回覆信件末尾均須附上格上租車 24 小時服務專線 0800-222-568 與案件編號。',
+        },
+        {
+          id: 'kb-yulon-energy-ev',
+          title: '裕電俥電快充樁故障碼手冊.md',
+          business_unit: '裕電俥電',
+          category: '維運手冊',
+          content:
+            '故障碼 E-402（通訊逾時異常）：常見原因為充電槍 CP 訊號線接點氧化、車端 BMS 通訊握手逾時或站點 4G 路由器瞬斷。現場處置順序：1. 先遠端重啟樁體控制板；2. 檢查槍頭插針是否積塵或鬆動；3. 若連續 3 次握手失敗，派員攜帶備用 CP 線束與通訊模組前往檢修。\n\n' +
+            '故障碼 E-510（直流模組過溫保護）：當環境溫度高於 38 度或濾網堵塞時觸發降載保護。應立即檢查風扇運轉電流並更換進氣濾網，超過 50,000 元之功率模組更換須通知維運主管（ops-dispatch@yulon-energy.com.tw）核准派工。',
+        },
+        {
+          id: 'kb-tac-risk',
+          title: '裕融企業中古車徵審風控紅線.md',
+          business_unit: '裕融企業',
+          category: '金融法遵',
+          content:
+            '第一條（聯徵查詢頻率紅線）：申請人近 3 個月內聯徵新業務查詢次數超過 4 次者，列為中高度風險件（Risk Tier B2 以上），不可自動核准，必須補附最近 6 個月完整薪轉存摺內頁或扣繳憑單。\n\n' +
+            '第二條（高金額覆核門檻）：單筆中古車融資申請金額超過 100,000 元且屬 B2 風險等級以上者，強制轉交風控審查委員會（risk-committee@tac.com.tw）進行雙人複核，並嚴禁於外部模型輸入申請人身分證字號與完整手機號碼。',
+        },
+      ];
+
+      for (const d of seedDocs) {
+        const chunks = splitTextIntoChunks(d.content, 240);
+        db.prepare(
+          'INSERT INTO ai_kb_documents (id, title, business_unit, category, content, chunk_count, owner_email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(d.id, d.title, d.business_unit, d.category, d.content, chunks.length, 'hq-seed@yulon-group.com', now);
+        chunks.forEach((ch, idx) => {
+          db.prepare(
+            'INSERT INTO ai_kb_chunks (id, doc_id, business_unit, doc_title, chunk_index, chunk_text) VALUES (?, ?, ?, ?, ?, ?)',
+          ).run(`${d.id}-c${idx + 1}`, d.id, d.business_unit, d.title, idx + 1, ch);
+        });
+      }
+    }
+  }
+
+  function splitTextIntoChunks(text: string, maxLen = 260): string[] {
+    const paragraphs = text
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const chunks: string[] = [];
+    for (const p of paragraphs) {
+      if (p.length <= maxLen) {
+        chunks.push(p);
+      } else {
+        for (let i = 0; i < p.length; i += maxLen - 40) {
+          chunks.push(p.slice(i, i + maxLen));
+        }
+      }
+    }
+    return chunks.length > 0 ? chunks : [text.trim().slice(0, maxLen)];
+  }
+
+  function scoreChunk(query: string, chunkText: string): number {
+    const q = query.toLowerCase().trim();
+    const t = chunkText.toLowerCase();
+    if (!q) return 0;
+    let score = 0;
+    // Word / token matches
+    const tokens = q.split(/[\s,，。、？！?!/()（）:：]+/).filter((w) => w.length >= 2);
+    for (const tok of tokens) {
+      if (t.includes(tok)) score += 3.0;
+    }
+    // CJK bigram overlap for Chinese semantic recall
+    const cleanQ = q.replace(/[\s,，。、？！?!/()（）:：]/g, '');
+    let bigramHits = 0;
+    let totalBigrams = 0;
+    for (let i = 0; i < cleanQ.length - 1; i++) {
+      const bg = cleanQ.slice(i, i + 2);
+      totalBigrams++;
+      if (t.includes(bg)) bigramHits++;
+    }
+    if (totalBigrams > 0) {
+      score += (bigramHits / totalBigrams) * 10.0;
+    }
+    return Number(Math.min(0.99, score / 10).toFixed(2));
+  }
+
+  router.get('/kb/documents', (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const db = getDb();
+    try {
+      ensureKbTables(db);
+      const rows =
+        user.role === 'group-admin'
+          ? db.prepare('SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents ORDER BY created_at DESC').all()
+          : db
+              .prepare("SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents WHERE business_unit = ? OR business_unit = '裕隆集團總部' ORDER BY created_at DESC")
+              .all(user.bu);
+      return c.json({ data: rows, scope: { role: user.role, bu: user.bu, canManage: user.role !== 'member' } });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/kb/upload', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role === 'member') {
+      return c.json({ error: '權限不足：一般同仁僅可查詢與問答，維護知識庫請洽所屬事業體 AI 種子窗口。' }, 403);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const title = String(body.title || '').trim() || `未命名文件-${Date.now()}.md`;
+    const content = String(body.content || '').trim();
+    const category = String(body.category || '部門 SOP').trim();
+    const businessUnit = user.role === 'group-admin' ? String(body.business_unit || '裕隆集團總部').trim() : user.bu;
+
+    if (!content) return c.json({ error: '文件內容不可為空' }, 400);
+
+    const sensitiveHits = scanSensitiveContent(content);
+    if (sensitiveHits.length > 0) {
+      return c.json(
+        { error: `知識庫入庫攔截：偵測到「${sensitiveHits.join('、')}」，請先去識別化後再上傳。`, sensitiveHits },
+        400,
+      );
+    }
+
+    const id = `kb-${Date.now()}`;
+    const now = new Date().toISOString();
+    const chunks = splitTextIntoChunks(content, 260);
+    const db = getDb();
+    try {
+      ensureKbTables(db);
+      db.prepare(
+        'INSERT INTO ai_kb_documents (id, title, business_unit, category, content, chunk_count, owner_email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, title, businessUnit, category, content, chunks.length, user.email, now);
+      chunks.forEach((ch, idx) => {
+        db.prepare(
+          'INSERT INTO ai_kb_chunks (id, doc_id, business_unit, doc_title, chunk_index, chunk_text) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(`${id}-c${idx + 1}`, id, businessUnit, title, idx + 1, ch);
+      });
+      return c.json({ success: true, data: { id, title, business_unit: businessUnit, category, chunk_count: chunks.length } });
+    } finally {
+      db.close();
+    }
+  });
+
+  // Upload PDF / DOCX / XLSX / TXT / MD / CSV and parse automatically
+  router.post('/kb/upload-file', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role === 'member') {
+      return c.json({ error: '權限不足：一般同仁僅可查詢與問答，上傳知識文件請洽所屬事業體 AI 種子窗口。' }, 403);
+    }
+
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) return c.json({ error: '無法讀取上傳表單資料' }, 400);
+    const file = formData.get('file');
+    if (!file || typeof file === 'string') {
+      return c.json({ error: '請選取要上傳的檔案（支援 PDF、Word、Excel、Markdown、純文字）' }, 400);
+    }
+
+    const originalName = (file as File).name || `document-${Date.now()}`;
+    const ext = path.extname(originalName).toLowerCase();
+    const allowedExts = new Set(['.pdf', '.docx', '.xlsx', '.xlsm', '.txt', '.md', '.csv']);
+    if (!allowedExts.has(ext)) {
+      return c.json({ error: `不支援的檔案格式（${ext || '無副檔名'}），僅支援 PDF、DOCX、XLSX、TXT、MD、CSV。` }, 400);
+    }
+
+    const arrayBuf = await (file as File).arrayBuffer();
+    if (arrayBuf.byteLength > 10 * 1024 * 1024) {
+      return c.json({ error: '單一檔案上限為 10 MB，請拆分後再上傳。' }, 400);
+    }
+
+    const tmpPath = path.join(os.tmpdir(), `yulon-kb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+    let extractedText = '';
+    let pageCount = 1;
+    try {
+      fs.writeFileSync(tmpPath, Buffer.from(arrayBuf));
+      const { stdout } = await execFileAsync('python', [parseDocScriptPath, tmpPath, ext], {
+        timeout: 45000,
+        maxBuffer: 20 * 1024 * 1024,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      });
+      const parsed = JSON.parse(stdout.trim());
+      if (!parsed.ok || !parsed.text) {
+        return c.json({ error: parsed.error || '檔案解析失敗' }, 400);
+      }
+      extractedText = String(parsed.text).trim();
+      pageCount = Number(parsed.pages || 1);
+    } catch (err: any) {
+      const msg = err?.stdout ? (() => { try { return JSON.parse(err.stdout).error; } catch { return ''; } })() : '';
+      return c.json({ error: msg || `檔案解析失敗：${err?.message || err}` }, 400);
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+
+    const sensitiveHits = scanSensitiveContent(extractedText);
+    if (sensitiveHits.length > 0) {
+      return c.json(
+        { error: `知識庫入庫攔截：檔案內偵測到「${sensitiveHits.join('、')}」，請先去識別化後再上傳。`, sensitiveHits },
+        400,
+      );
+    }
+
+    const title = String(formData.get('title') || '').trim() || originalName;
+    const category = String(formData.get('category') || '部門 SOP').trim();
+    const businessUnit =
+      user.role === 'group-admin'
+        ? String(formData.get('business_unit') || '裕隆集團總部').trim()
+        : user.bu;
+
+    const id = `kb-${Date.now()}`;
+    const now = new Date().toISOString();
+    const chunks = splitTextIntoChunks(extractedText, 260);
+    const db = getDb();
+    try {
+      ensureKbTables(db);
+      db.prepare(
+        'INSERT INTO ai_kb_documents (id, title, business_unit, category, content, chunk_count, owner_email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(id, title, businessUnit, category, extractedText, chunks.length, user.email, now);
+      chunks.forEach((ch, idx) => {
+        db.prepare(
+          'INSERT INTO ai_kb_chunks (id, doc_id, business_unit, doc_title, chunk_index, chunk_text) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(`${id}-c${idx + 1}`, id, businessUnit, title, idx + 1, ch);
+      });
+      return c.json({
+        success: true,
+        data: {
+          id,
+          title,
+          business_unit: businessUnit,
+          category,
+          chunk_count: chunks.length,
+          pages: pageCount,
+          char_count: extractedText.length,
+        },
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.delete('/kb/documents/:id', (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role === 'member') {
+      return c.json({ error: '權限不足：一般同仁無權刪除知識庫文件。' }, 403);
+    }
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureKbTables(db);
+      const doc = db.prepare('SELECT business_unit FROM ai_kb_documents WHERE id = ?').get(id) as any;
+      if (doc && user.role !== 'group-admin' && doc.business_unit !== user.bu) {
+        return c.json({ error: `越權攔截：無法刪除 ${doc.business_unit} 之知識庫文件` }, 403);
+      }
+      db.prepare('DELETE FROM ai_kb_chunks WHERE doc_id = ?').run(id);
+      db.prepare('DELETE FROM ai_kb_documents WHERE id = ?').run(id);
+      return c.json({ success: true, id });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/kb/search', async (c) => {
+    const { user, unauthResp } = requireAuth(c);
+    if (!user) return unauthResp!;
+    const body = await c.req.json().catch(() => ({}));
+    const query = String(body.query || '').trim();
+    const topK = Math.max(1, Math.min(8, Number(body.top_k || 3)));
+    const askLlm = body.ask_llm !== false;
+
+    if (!query) return c.json({ error: '請輸入檢索問題' }, 400);
+
+    const db = getDb();
+    let candidates: any[] = [];
+    try {
+      ensureKbTables(db);
+      candidates =
+        user.role === 'group-admin'
+          ? db.prepare('SELECT * FROM ai_kb_chunks').all()
+          : db.prepare("SELECT * FROM ai_kb_chunks WHERE business_unit = ? OR business_unit = '裕隆集團總部'").all(user.bu);
+    } finally {
+      db.close();
+    }
+
+    const scored = candidates
+      .map((ch) => ({
+        ...ch,
+        score: scoreChunk(query, ch.chunk_text),
+      }))
+      .filter((ch) => ch.score > 0.05)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK);
+
+    let answer = '';
+    if (askLlm) {
+      if (scored.length === 0) {
+        answer = `在您目前權限範圍（${user.role === 'group-admin' ? '全集團' : user.bu}）的知識庫中，找不到與「${query}」相關的規範切片。`;
+      } else {
+        const contextText = scored
+          .map((s) => `[來源: ${s.doc_title} #切片${s.chunk_index} | ${s.business_unit}]\n${s.chunk_text}`)
+          .join('\n\n');
+        try {
+          const resp = await fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+            method: 'POST',
+            headers: getQwenHeaders(),
+            body: JSON.stringify({
+              model: 'qwen3.8-27b',
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    '你是裕隆集團企業知識庫問答助理。請嚴格依據提供的知識切片以繁體中文回答，不可編造切片中沒有的規範，並在結論處標註引用來源（例如 [來源: 檔名 #切片X]）。禁止使用 Emoji。',
+                },
+                { role: 'user', content: `檢索命中切片：\n${contextText}\n\n使用者問題：${query}` },
+              ],
+              temperature: 0.2,
+            }),
+            signal: AbortSignal.timeout(20000),
+          });
+          if (resp.ok) {
+            const j: any = await resp.json();
+            answer = String(j?.choices?.[0]?.message?.content || '').trim();
+          } else {
+            answer = `（模型閘道 HTTP ${resp.status}，請先參考左側命中的原始知識切片）`;
+          }
+        } catch {
+          answer = '（無法連通內網模型閘道，請參考左側命中的原始知識切片）';
+        }
+      }
+    }
+
+    return c.json({
+      success: true,
+      scope: { role: user.role, bu: user.bu },
+      hits: scored,
+      answer,
+    });
+  });
+
+  return router;
+});
