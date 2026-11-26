@@ -12,6 +12,12 @@ import {
   resolveOfficialSessionUser,
   type OfficialHubUser,
 } from '../auth/official-user.js';
+import {
+  deliverInAppNotifications,
+  findOwnerUserIds,
+  findReviewerUserIds,
+  runArtifactExpirySweep,
+} from '../services/yulon-notifications.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -347,6 +353,24 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       authenticated: Boolean(user),
       user,
     });
+  });
+
+  // On-demand trigger for 90-day artifact review expiry check (also runs automatically every 6h via scheduler)
+  router.post('/ai-hub/governance/run-expiry-check', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin' && user.role !== 'bu-reviewer') {
+      return c.json({ error: '權限不足：僅審核主管或集團治理審核員可手動觸發覆核巡檢。' }, 403);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const lookaheadDays = Math.max(1, Math.min(90, Number(body.lookahead_days ?? 14)));
+    const db = getDb();
+    try {
+      const summary = await runArtifactExpirySweep(app, db, lookaheadDays);
+      return c.json({ success: true, ...summary });
+    } finally {
+      db.close();
+    }
   });
 
   // Summary statistics across all 7 applications (syncs promptCount live from NocoBase 2)
@@ -958,7 +982,14 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id,
       );
       const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id);
-      return c.json({ data: updated });
+      const reviewers = findReviewerUserIds(db, existing.business_unit);
+      const notify = await deliverInAppNotifications(
+        app,
+        reviewers,
+        `待審核工具：${existing.title}（${existing.business_unit}）`,
+        `${user.display_name}（${user.email}）已提交 AI 工具「${existing.title}」申請上架市集，已通過個資與金鑰初檢，請前往 AI 工具建置中心審核。`,
+      );
+      return c.json({ data: updated, notification: notify });
     } finally {
       db.close();
     }
@@ -998,9 +1029,21 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         ).run('rejected', user.email, note || '已退回修訂，請依規範調整提示詞或介面後重新提交。', now, id);
       }
 
-      const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id);
+      const updated = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
+      const owners = findOwnerUserIds(db, existing.owner_email);
+      const notify = await deliverInAppNotifications(
+        app,
+        owners,
+        decision === 'approve'
+          ? `審核通過已上架：${existing.title}`
+          : `審核退回修訂：${existing.title}`,
+        decision === 'approve'
+          ? `您的 AI 工具「${existing.title}」已由 ${user.display_name} 核准上架至應用市集，90 天覆核到期日為 ${updated?.expires_at || ''}。`
+          : `您的 AI 工具「${existing.title}」已由 ${user.display_name} 退回修訂。審核備註：${note || '請依規範調整提示詞或介面後重新提交。'}`,
+      );
       return c.json({
         data: updated,
+        notification: notify,
         publishUrl: decision === 'approve' ? `/main/api/ai-hub/artifacts/${id}/render` : undefined,
       });
     } finally {

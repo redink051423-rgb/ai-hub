@@ -4,7 +4,7 @@ import { knowledgeDefinition } from '@nocobase/app-plugin-knowledge/client/route
 import { createAppClientConfig } from '@nocobase/app-client';
 import { readAppClientRuntimeConfig } from '@nocobase/app-client/runtime';
 import { includeNotificationTemplateRoutes } from './pages/settings/notification-routes.js';
-import { Home, Sparkles, Wand2, Server, BookOpen } from 'lucide-react';
+import { Home, Sparkles, Wand2, Server, BookOpen, Bell } from 'lucide-react';
 import settingsShellRoutes from './pages/settings/shell-routes.js';
 import {
   defineAppRoutes,
@@ -53,13 +53,12 @@ const appRoutes: AppClientRouteContribution = defineAppRoutes([
     path: '/',
   },
   {
-    // Declares no navigation, so the application decides where its entry goes (for example a sidebar item with an
-    // unread badge). The plugin's API answers each person's own messages only, so the page needs no authorization of
-    // its own.
     authz: 'skip',
     auth: 'required',
     componentLoader: () => import('./pages/inbox.js'),
     name: 'inbox',
+    navigation: { title: '通知中心', icon: Bell },
+    breadcrumb: { title: '通知中心' },
     path: '/inbox',
   },
   {
