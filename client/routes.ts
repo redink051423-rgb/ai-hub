@@ -1,5 +1,6 @@
 import databaseExplorerRoutes from './pages/settings/database-explorer/routes.js';
 import aiAgentsRoutes from './pages/settings/ai-agents/routes.js';
+import { knowledgeDefinition } from '@nocobase/app-plugin-knowledge/client/routes';
 import { createAppClientConfig } from '@nocobase/app-client';
 import { readAppClientRuntimeConfig } from '@nocobase/app-client/runtime';
 import { includeNotificationTemplateRoutes } from './pages/settings/notification-routes.js';
@@ -36,12 +37,10 @@ const appRoutes: AppClientRouteContribution = defineAppRoutes([
     path: '/ai-gateway',
   },
   {
+    ...knowledgeDefinition({ path: '/ai-knowledge' }),
     authz: 'skip',
-    auth: 'required',
-    componentLoader: () => import('./pages/ai-knowledge/index.js'),
-    name: 'ai-knowledge',
     navigation: { title: '集團知識庫中心', icon: BookOpen },
-    path: '/ai-knowledge',
+    breadcrumb: { title: '集團知識庫中心' },
   },
   {
     // Every signed-in user reaches the landing page. `authz: 'skip'` takes it out of page authorization entirely, so

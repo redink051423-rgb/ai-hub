@@ -9,17 +9,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  buildClearSessionCookie,
-  buildSessionCookie,
-  ensureUsersTable,
-  getSsoStatus,
-  resolveAuthUser,
-  ROLE_LABELS,
-  SEED_ACCOUNTS,
-  signSessionToken,
-  verifyPassword,
-  type AuthUser,
-} from '../auth/yulon-auth';
+  resolveOfficialSessionUser,
+  type OfficialHubUser,
+} from '../auth/official-user.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -323,75 +315,38 @@ function ensureArtifactsTable(db: DatabaseSync) {
   }
 }
 
-export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiRoutes(() => {
+export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiRoutes((app) => {
   const router = new Hono();
 
   // =========================================================================
-  // 0. Enterprise Authentication & Three-Tier RBAC Session Endpoints
+  // 0. Official Better Auth Session & Three-Tier RBAC Identity Helper
   // =========================================================================
-  router.get('/ai-hub/auth/me', (c) => {
+  async function resolveAuthUser(c: any): Promise<OfficialHubUser | null> {
     const db = getDb();
     try {
-      ensureUsersTable(db);
+      return await resolveOfficialSessionUser(app, c, db);
     } finally {
       db.close();
     }
-    const user = resolveAuthUser(c);
+  }
+
+  async function requireAuth(c: any): Promise<{ user: OfficialHubUser | null; unauthResp?: Response }> {
+    const user = await resolveAuthUser(c);
+    if (!user) {
+      return {
+        user: null,
+        unauthResp: c.json({ error: '請先透過系統登入企業帳號後再執行此操作。', requireLogin: true }, 401),
+      };
+    }
+    return { user };
+  }
+
+  router.get('/ai-hub/me', async (c) => {
+    const user = await resolveAuthUser(c);
     return c.json({
       authenticated: Boolean(user),
-      user: user ? { ...user, role_label: ROLE_LABELS[user.role] || user.role } : null,
-      sso: getSsoStatus(),
-      directory: SEED_ACCOUNTS.map((a) => ({
-        email: a.email,
-        display_name: a.display_name,
-        role: a.role,
-        role_label: ROLE_LABELS[a.role],
-        bu: a.business_unit,
-        title: a.title,
-      })),
+      user,
     });
-  });
-
-  router.post('/ai-hub/auth/login', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    if (!email || !password) {
-      return c.json({ error: '請輸入企業信箱與密碼' }, 400);
-    }
-    const db = getDb();
-    try {
-      ensureUsersTable(db);
-      const row = db
-        .prepare('SELECT email, display_name, password_hash, role, business_unit, bu_code, title FROM ai_hub_users WHERE lower(email) = ?')
-        .get(email) as any;
-      if (!row || !verifyPassword(password, row.password_hash)) {
-        return c.json({ error: '帳號或密碼錯誤，請確認後重試。' }, 401);
-      }
-      const user: AuthUser = {
-        email: row.email,
-        display_name: row.display_name,
-        role: row.role,
-        bu: row.business_unit,
-        bu_code: row.bu_code,
-        title: row.title,
-      };
-      const token = signSessionToken(user);
-      c.header('Set-Cookie', buildSessionCookie(token));
-      return c.json({
-        success: true,
-        token,
-        user: { ...user, role_label: ROLE_LABELS[user.role] || user.role },
-        sso: getSsoStatus(),
-      });
-    } finally {
-      db.close();
-    }
-  });
-
-  router.post('/ai-hub/auth/logout', (c) => {
-    c.header('Set-Cookie', buildClearSessionCookie());
-    return c.json({ success: true });
   });
 
   // Summary statistics across all 7 applications (syncs promptCount live from NocoBase 2)
@@ -797,20 +752,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
-  // 9. Web Artifacts Studio CRUD, Real Session RBAC, Private/Public Split & RAG Binding
-  function requireAuth(c: any): { user: AuthUser | null; unauthResp?: Response } {
-    const user = resolveAuthUser(c);
-    if (!user) {
-      return {
-        user: null,
-        unauthResp: c.json({ error: '請先登入裕隆企業帳號後再執行此操作。', requireLogin: true }, 401),
-      };
-    }
-    return { user };
-  }
-
-  router.get('/ai-hub/artifacts', (c) => {
-    const { user, unauthResp } = requireAuth(c);
+  // 9. Web Artifacts Studio CRUD, Official Better Auth RBAC, Private/Public Split & RAG Binding
+  router.get('/ai-hub/artifacts', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const db = getDb();
     try {
@@ -839,8 +783,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
-  router.get('/ai-hub/artifacts/:id', (c) => {
-    const { user, unauthResp } = requireAuth(c);
+  router.get('/ai-hub/artifacts/:id', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const id = c.req.param('id');
     const db = getDb();
@@ -861,7 +805,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   router.post('/ai-hub/artifacts', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const body = await c.req.json().catch(() => ({}));
     const now = new Date().toISOString();
@@ -950,8 +894,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
-  router.delete('/ai-hub/artifacts/:id', (c) => {
-    const { user, unauthResp } = requireAuth(c);
+  router.delete('/ai-hub/artifacts/:id', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const id = c.req.param('id');
     const db = getDb();
@@ -977,7 +921,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // Guardrail 3 & 4: Submit for Review (with PII / Secret scan)
   router.post('/ai-hub/artifacts/:id/submit-review', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     if (user.role === 'member') {
       return c.json({ error: '權限不足：一般同仁僅可建立個人私有工具，如需公開上架市集請洽所屬事業體 AI 種子窗口。' }, 403);
@@ -1022,7 +966,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // Guardrail 3: Reviewer / Group-Admin Approve or Reject (sets 90-day expiry on approval)
   router.post('/ai-hub/artifacts/:id/review', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const id = c.req.param('id');
     const body = await c.req.json().catch(() => ({}));
@@ -1066,7 +1010,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // Legacy direct publish restricted to reviewers / group-admin
   router.post('/ai-hub/artifacts/:id/publish', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const id = c.req.param('id');
     if (user.role !== 'bu-reviewer' && user.role !== 'group-admin') {
@@ -1097,9 +1041,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   // Guardrail 1: Strict CSP + published-only (or private-owner-only) standalone render
-  router.get('/ai-hub/artifacts/:id/render', (c) => {
+  router.get('/ai-hub/artifacts/:id/render', async (c) => {
     const id = c.req.param('id');
-    const authUser = resolveAuthUser(c);
+    const authUser = await resolveAuthUser(c);
     const db = getDb();
     try {
       ensureArtifactsTable(db);
@@ -2007,7 +1951,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // REST Action Endpoint (OpenAPI 3.1 target — enforces verified session identity)
   router.post('/gateway/actions/work-order', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const body = await c.req.json().catch(() => ({}));
     const userCtx = {
@@ -2040,7 +1984,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // 11. Yulon Group AI App Marketplace Portal (Embedded as NocoBase 2 Homepage)
   router.get('/ai-hub/marketplace/render', async (c) => {
-    const authUser = resolveAuthUser(c);
+    const authUser = await resolveAuthUser(c);
     const db = getDb();
     let publishedArtifacts: any[] = [];
     let privateArtifacts: any[] = [];
@@ -2591,8 +2535,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     return Number(Math.min(0.99, score / 10).toFixed(2));
   }
 
-  router.get('/kb/documents', (c) => {
-    const { user, unauthResp } = requireAuth(c);
+  router.get('/kb/documents', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const db = getDb();
     try {
@@ -2610,7 +2554,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   router.post('/kb/upload', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     if (user.role === 'member') {
       return c.json({ error: '權限不足：一般同仁僅可查詢與問答，維護知識庫請洽所屬事業體 AI 種子窗口。' }, 403);
@@ -2653,7 +2597,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   // Upload PDF / DOCX / XLSX / TXT / MD / CSV and parse automatically
   router.post('/kb/upload-file', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     if (user.role === 'member') {
       return c.json({ error: '權限不足：一般同仁僅可查詢與問答，上傳知識文件請洽所屬事業體 AI 種子窗口。' }, 403);
@@ -2751,8 +2695,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
-  router.delete('/kb/documents/:id', (c) => {
-    const { user, unauthResp } = requireAuth(c);
+  router.delete('/kb/documents/:id', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     if (user.role === 'member') {
       return c.json({ error: '權限不足：一般同仁無權刪除知識庫文件。' }, 403);
@@ -2774,7 +2718,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   router.post('/kb/search', async (c) => {
-    const { user, unauthResp } = requireAuth(c);
+    const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
     const body = await c.req.json().catch(() => ({}));
     const query = String(body.query || '').trim();
