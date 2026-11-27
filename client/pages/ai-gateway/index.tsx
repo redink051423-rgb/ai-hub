@@ -200,10 +200,18 @@ export default function AiGatewayPage(): ReactElement {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {user && (
-              <Button variant="outline" size="sm" onClick={loadGatewayData}>
-                <RefreshCwIcon className="w-4 h-4 mr-1.5" />
-                重新整理
-              </Button>
+              <>
+                <a
+                  href="/main/settings"
+                  className="inline-flex items-center justify-center rounded-md text-xs font-medium border border-slate-200 bg-white hover:bg-slate-50 h-8 px-3 text-slate-700"
+                >
+                  管理 API 密鑰
+                </a>
+                <Button variant="outline" size="sm" onClick={loadGatewayData}>
+                  <RefreshCwIcon className="w-4 h-4 mr-1.5" />
+                  重新整理
+                </Button>
+              </>
             )}
             <YulonAuthHeaderControls user={user} onLogout={logout} />
           </div>

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Application } from '@nocobase/app-server/application';
 import { authenticationToken, type AuthEnv } from '@nocobase/app-plugin-authentication';
+import { isApiKeySession } from '@nocobase/app-plugin-api-keys/server';
 import type { Context } from 'hono';
 
 export type YulonRole = 'member' | 'bu-seed' | 'bu-reviewer' | 'group-admin';
@@ -14,6 +15,7 @@ export interface OfficialHubUser {
   bu: string;
   bu_code: string;
   title: string;
+  auth_method?: 'api-key' | 'session';
 }
 
 export const ROLE_LABELS: Record<YulonRole, string> = {
@@ -103,6 +105,7 @@ export async function resolveOfficialSessionUser(
     const u = session.user;
     const role = resolveRoleFromDb(db, String(u.id), String(u.email || ''));
     const { bu, bu_code } = inferBuFromEmail(String(u.email || ''));
+    const viaApiKey = isApiKeySession(session as any, c.req.raw.headers);
     return {
       id: String(u.id),
       email: String(u.email || ''),
@@ -112,6 +115,7 @@ export async function resolveOfficialSessionUser(
       bu,
       bu_code,
       title: ROLE_LABELS[role],
+      auth_method: viaApiKey ? 'api-key' : 'session',
     };
   } catch {
     return null;

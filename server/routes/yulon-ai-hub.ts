@@ -1820,22 +1820,33 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     },
   ];
 
-  // OpenAPI 3.1 Spec for M365 Copilot & Google Gemini Enterprise registration
+  // OpenAPI 3.1 Spec for M365 Copilot & Google Gemini Enterprise registration (Official API Key Auth)
   router.get('/gateway/openapi.json', (c) => {
     return c.json({
       openapi: '3.1.0',
       info: {
         title: 'Yulon Group NocoBase Action Layer Gateway',
-        version: '1.0.0',
+        version: '1.1.0',
         description:
-          '裕隆集團統一對外 Action Gateway：供 M365 Copilot Declarative Agent 與 Google Gemini Enterprise Extensions 註冊使用，內建使用者身分透傳驗證、動態讀取 NocoBase 2 參數設定表並寫入工單底座。',
+          '裕隆集團統一對外 Action Gateway：供 M365 Copilot Declarative Agent 與 Google Gemini Enterprise Extensions 註冊使用，採官方 API 密鑰（x-api-key）驗證身分與所屬事業體權限，動態讀取參數規範並寫入工單。',
       },
       servers: [{ url: 'http://localhost:13000/main/api' }],
+      components: {
+        securitySchemes: {
+          ApiKeyAuth: {
+            type: 'apiKey',
+            in: 'header',
+            name: 'x-api-key',
+            description: '於系統設定核發之官方 API 密鑰，系統將自動對應至該帳號之事業體與角色權限。',
+          },
+        },
+      },
+      security: [{ ApiKeyAuth: [] }],
       paths: {
         '/ai-hub/prompts/{code}': {
           get: {
             operationId: 'getStandardPrompt',
-            summary: '依固定資產編號從 NocoBase 2 即時拉取集團標準提示詞',
+            summary: '依固定資產編號即時拉取集團標準提示詞',
             parameters: [
               {
                 name: 'code',
@@ -1854,22 +1865,19 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         '/gateway/actions/work-order': {
           post: {
             operationId: 'executeAiWorkOrder',
-            summary: '依子公司參數表執行 AI 工單建立與審批判定',
-            parameters: [
-              { name: 'X-User-Email', in: 'header', required: true, schema: { type: 'string' } },
-              { name: 'X-User-Role', in: 'header', required: true, schema: { type: 'string', enum: ['bu-user', 'group-admin'] } },
-              { name: 'X-User-BU', in: 'header', required: true, schema: { type: 'string' } },
-            ],
+            summary: '依官方 API 密鑰身分與子公司參數表執行 AI 工單建立與審批判定',
+            security: [{ ApiKeyAuth: [] }],
             requestBody: {
               required: true,
               content: {
                 'application/json': {
-                  schema: MCP_TOOLS_MANIFEST[1].inputSchema,
+                  schema: MCP_TOOLS_MANIFEST[2].inputSchema,
                 },
               },
             },
             responses: {
               '200': { description: '工單建立成功並回傳 4 步驟執行軌跡' },
+              '401': { description: '缺少有效之官方 API 密鑰或系統登入工作階段' },
               '403': { description: '跨事業體越權存取已攔截' },
             },
           },
@@ -1879,19 +1887,19 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   router.get('/gateway/mcp/tools', (c) => {
-    return c.json({ protocol: 'MCP-JSON-RPC-2.0', endpoint: '/main/api/gateway/mcp', tools: MCP_TOOLS_MANIFEST });
+    return c.json({
+      protocol: 'MCP-JSON-RPC-2.0',
+      auth: { type: 'apiKey', header: 'x-api-key' },
+      endpoint: '/main/api/gateway/mcp',
+      tools: MCP_TOOLS_MANIFEST,
+    });
   });
 
-  // Standard MCP JSON-RPC 2.0 endpoint
+  // Standard MCP JSON-RPC 2.0 endpoint (enforces official Better Auth Session or API Key on tools/call)
   router.post('/gateway/mcp', async (c) => {
     const rpc: any = await c.req.json().catch(() => ({}));
     const id = rpc.id ?? null;
     const method = rpc.method;
-    const userCtx = {
-      email: c.req.header('x-user-email') || 'anonymous@yulon-group.com',
-      role: c.req.header('x-user-role') || 'bu-user',
-      bu: c.req.header('x-user-bu') || '',
-    };
 
     if (method === 'initialize') {
       return c.json({
@@ -1899,7 +1907,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'yulon-nocobase-mcp-gateway', version: '1.0.0' },
+          serverInfo: { name: 'yulon-nocobase-mcp-gateway', version: '1.1.0' },
           capabilities: { tools: {} },
         },
       });
@@ -1910,6 +1918,26 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
 
     if (method === 'tools/call') {
+      const authUser = await resolveAuthUser(c);
+      if (!authUser) {
+        return c.json(
+          {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32001,
+              message: '未驗證存取：請於 HTTP 標頭攜帶有效之官方 API 密鑰（x-api-key）或登入工作階段。',
+            },
+          },
+          401,
+        );
+      }
+
+      const userCtx = {
+        email: authUser.email,
+        role: authUser.role === 'group-admin' ? 'group-admin' : 'bu-user',
+        bu: authUser.bu_code,
+      };
       const toolName = rpc.params?.name;
       const args = rpc.params?.arguments || {};
 
@@ -1992,7 +2020,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     return c.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown method: ${method}` } }, 400);
   });
 
-  // REST Action Endpoint (OpenAPI 3.1 target — enforces verified session identity)
+  // REST Action Endpoint (OpenAPI 3.1 target — enforces official Better Auth session or x-api-key)
   router.post('/gateway/actions/work-order', async (c) => {
     const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
@@ -2003,7 +2031,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       bu: user.bu_code,
     };
     const result = await executeActionWorkOrder(body, userCtx);
-    return c.json(result, result.httpStatus as any);
+    return c.json({ ...result, auth_method: user.auth_method || 'session' }, result.httpStatus as any);
   });
 
   // Live mirrors of NocoBase 2 Config Table & Work Orders for the Demo Console
