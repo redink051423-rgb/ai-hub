@@ -2,7 +2,7 @@ import fileUi from '../extensions/nocobase-file-component-ui/locales/zh-CN.js';
 import type { AppResource } from './en-US.js';
 import systemZhCN from './system/zh-CN.js';
 
-const zhCN: AppResource = {
+const zhCN = {
   ...systemZhCN,
   ...fileUi,
   'navigation.home': '首頁',
@@ -21,6 +21,6 @@ const zhCN: AppResource = {
     ...systemZhCN.databaseExplorer,
     title: '資料庫總覽',
   },
-};
+} as AppResource;
 
 export default zhCN;

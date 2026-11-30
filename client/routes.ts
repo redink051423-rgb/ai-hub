@@ -38,7 +38,7 @@ const appRoutes: AppClientRouteContribution = defineAppRoutes([
   },
   {
     ...knowledgeDefinition({ path: '/ai-knowledge' }),
-    authz: 'skip',
+    authz: 'skip' as const,
     navigation: { title: '集團知識庫中心', icon: BookOpen },
     breadcrumb: { title: '集團知識庫中心' },
   },

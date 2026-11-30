@@ -15,7 +15,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dbPath = path.resolve(__dirname, '../../storage/database.sqlite');
 
 const YULON_SPACES: ReadonlyArray<SpaceRef & { readonly title: string }> = [
-  { scope: 'system', scopeId: '', title: '裕隆集團總部共用知識庫' },
+  { scope: 'default', scopeId: '', title: '裕隆集團總部共用知識庫' },
   { scope: 'bu', scopeId: 'carplus', title: '格上租車知識空間' },
   { scope: 'bu', scopeId: 'yulon-energy', title: '裕電俥電知識空間' },
   { scope: 'bu', scopeId: 'tac', title: '裕融企業知識空間' },
@@ -27,7 +27,8 @@ const PROPOSE_ACCESS: KnowledgeAccess = { read: true, propose: true, edit: false
 const FULL_ACCESS: KnowledgeAccess = { read: true, propose: true, edit: true, manage: true };
 
 function normalizeSpace(ref: SpaceRef): (SpaceRef & { readonly title: string }) | null {
-  const scope = String(ref?.scope || '').trim().toLowerCase();
+  const rawScope = String(ref?.scope || '').trim().toLowerCase();
+  const scope = rawScope === 'system' ? 'default' : rawScope;
   const scopeId = String(ref?.scopeId || '').trim().toLowerCase();
   return YULON_SPACES.find((s) => s.scope === scope && s.scopeId === scopeId) ?? null;
 }
@@ -40,7 +41,7 @@ function accessForUserOnSpace(
   const norm = normalizeSpace(space);
   if (!norm) return NO_SPACE_ACCESS;
   if (user.role === 'group-admin') return FULL_ACCESS;
-  if (norm.scope === 'system') {
+  if (norm.scope === 'default') {
     return user.role === 'member' ? READ_ONLY_ACCESS : PROPOSE_ACCESS;
   }
   if (norm.scope === 'bu' && norm.scopeId === user.bu_code) {
@@ -60,8 +61,8 @@ export default class YulonKnowledgeAccessProvider extends ServiceProvider<Applic
       },
       inherits(ref: SpaceRef): readonly SpaceRef[] {
         const found = normalizeSpace(ref);
-        if (!found || found.scope === 'system') return [];
-        return [{ scope: 'system', scopeId: '' }];
+        if (!found || found.scope === 'default') return [];
+        return [{ scope: 'default', scopeId: '' }];
       },
       async title(ref: SpaceRef): Promise<string | null> {
         return normalizeSpace(ref)?.title ?? null;
