@@ -83,6 +83,9 @@ function parseKbIds(raw: string | string[] | undefined): string[] {
 
 const BUSINESS_UNITS = [
   '裕隆集團總部',
+  '數位發展處',
+  '資訊暨資安處',
+  '人資處',
   '裕日車',
   '裕融企業',
   '格上租車',
