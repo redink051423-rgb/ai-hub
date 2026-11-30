@@ -2054,16 +2054,99 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   });
 
   // 11. Yulon Group AI App Marketplace Portal (Embedded as NocoBase 2 Homepage)
+  function ensureFavoritesTable(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_user_favorites (
+        user_key TEXT PRIMARY KEY,
+        app_ids TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  function resolveAuthorDisplay(db: DatabaseSync, ownerEmail?: string, businessUnit?: string): string {
+    const email = String(ownerEmail || '').trim().toLowerCase();
+    if (!email) return '集團 AI 治理團隊';
+    try {
+      const row = db
+        .prepare('SELECT name, username FROM user WHERE lower(email) = ? AND deleted_at IS NULL LIMIT 1')
+        .get(email) as { name?: string; username?: string } | undefined;
+      if (row && (row.name || row.username)) {
+        return String(row.name || row.username);
+      }
+    } catch {
+      // ignore if user table unavailable
+    }
+    const knownMap: Record<string, string> = {
+      'seed.cs@car-plus.com.tw': '張專員',
+      'seed.ops@yulon-energy.com.tw': '吳工程師',
+      'seed.risk@tac.com.tw': '王襄理',
+      'reviewer.cs@car-plus.com.tw': '林經理',
+      'member.cs@car-plus.com.tw': '黃專員',
+      'admin@yulon-group.com': '陳總監',
+      'seed@yulon-group.com': businessUnit ? `${businessUnit} 種子團隊` : '集團 AI 種子團隊',
+    };
+    return knownMap[email] || email.split('@')[0];
+  }
+
+  router.get('/ai-hub/marketplace/favorites', async (c) => {
+    const authUser = await resolveAuthUser(c);
+    const userKey = authUser?.email?.toLowerCase() || '__default__';
+    const db = getDb();
+    try {
+      ensureFavoritesTable(db);
+      const row = db.prepare('SELECT app_ids FROM ai_user_favorites WHERE user_key = ?').get(userKey) as
+        | { app_ids?: string }
+        | undefined;
+      let ids: string[] = [];
+      if (row?.app_ids) {
+        try {
+          const parsed = JSON.parse(row.app_ids);
+          if (Array.isArray(parsed)) ids = parsed.map(String).slice(0, 6);
+        } catch {
+          ids = [];
+        }
+      }
+      return c.json({ data: ids, userKey: authUser ? authUser.email : null });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.put('/ai-hub/marketplace/favorites', async (c) => {
+    const authUser = await resolveAuthUser(c);
+    const userKey = authUser?.email?.toLowerCase() || '__default__';
+    const body = await c.req.json().catch(() => ({}));
+    const rawIds = Array.isArray(body.app_ids) ? body.app_ids : [];
+    const cleaned = Array.from(new Set(rawIds.map((x: any) => String(x || '').trim()).filter(Boolean))).slice(0, 6);
+    const now = new Date().toISOString();
+    const db = getDb();
+    try {
+      ensureFavoritesTable(db);
+      db.prepare('INSERT OR REPLACE INTO ai_user_favorites (user_key, app_ids, updated_at) VALUES (?, ?, ?)').run(
+        userKey,
+        JSON.stringify(cleaned),
+        now,
+      );
+      return c.json({ success: true, data: cleaned });
+    } finally {
+      db.close();
+    }
+  });
+
   router.get('/ai-hub/marketplace/render', async (c) => {
     const authUser = await resolveAuthUser(c);
     const db = getDb();
     let publishedArtifacts: any[] = [];
     let privateArtifacts: any[] = [];
+    let savedFavorites: string[] = [];
+    let authorMap: Record<string, string> = {};
     let promptCount = 0;
     let skillCount = 0;
     let kbCount = 0;
     try {
       ensureArtifactsTable(db);
+      ensureFavoritesTable(db);
       publishedArtifacts = db
         .prepare("SELECT id, title, description, business_unit, model, owner_email, daily_quota, daily_calls, expires_at FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility = 'public') ORDER BY updated_at DESC")
         .all();
@@ -2071,6 +2154,21 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         privateArtifacts = db
           .prepare("SELECT id, title, description, business_unit, model, owner_email FROM ai_web_artifacts WHERE visibility = 'private' AND owner_email = ? ORDER BY updated_at DESC")
           .all(authUser.email);
+      }
+      for (const a of [...publishedArtifacts, ...privateArtifacts]) {
+        authorMap[a.id] = resolveAuthorDisplay(db, a.owner_email, a.business_unit);
+      }
+      const favKey = authUser?.email?.toLowerCase() || '__default__';
+      const favRow = db.prepare('SELECT app_ids FROM ai_user_favorites WHERE user_key = ?').get(favKey) as
+        | { app_ids?: string }
+        | undefined;
+      if (favRow?.app_ids) {
+        try {
+          const parsed = JSON.parse(favRow.app_ids);
+          if (Array.isArray(parsed)) savedFavorites = parsed.map(String).slice(0, 6);
+        } catch {
+          savedFavorites = [];
+        }
       }
       promptCount = (db.prepare('SELECT count(*) as c FROM ai_prompts').get() as { c: number }).c;
       skillCount = (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
@@ -2101,6 +2199,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id: a.id,
         title: a.title,
         bu: a.business_unit || '裕隆集團總部',
+        author: authorMap[a.id] || '集團 AI 種子團隊',
         desc: a.description || '已通過審核發佈之部門專屬 AI 互動工具。',
         url: `http://localhost:13000/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
       })),
@@ -2108,6 +2207,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id: 'group-ai-knowledge-rag',
         title: '集團知識庫中心',
         bu: '裕隆集團總部',
+        author: '集團 AI 治理團隊',
         desc: '集中檢索各事業體標準規範與作業手冊，提供附來源依據之精準問答。',
         url: 'http://localhost:13000/main/ai-knowledge',
       },
@@ -2115,6 +2215,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id: 'mcp-copilot-gateway',
         title: '企業 AI 整合閘道',
         bu: '裕隆集團總部',
+        author: '集團 AI 治理團隊',
         desc: '整合 M365 Copilot 與 Google Gemini Enterprise，依員工權限安全派發跨部門工單。',
         url: 'http://localhost:13000/main/ai-gateway',
       },
@@ -2122,6 +2223,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id: 'group-ai-asset-hub',
         title: '集團 AI 資產全景',
         bu: '裕隆集團總部',
+        author: '集團 AI 治理團隊',
         desc: '跨事業體檢索標準提示詞、共用技能、知識庫與合規審查進度。',
         url: 'http://localhost:13000/main/ai-hub',
       },
@@ -2159,7 +2261,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       </a>
     </div>
 
-    <!-- Minimal 4 KPI Strip (Clean Divider, Zero Nested Boxes) -->
+    <!-- Minimal 4 KPI Strip -->
     <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
       <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
         <div class="text-[11px] text-slate-500">已發佈共享應用</div>
@@ -2179,10 +2281,24 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       </div>
     </div>
 
+    <!-- Personal Favorites 6-Slot Shortcut Strip -->
+    <section class="bg-white border border-slate-200/80 rounded-xl p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-xs font-bold text-slate-900">我的最愛</h2>
+          <p class="text-[11px] text-slate-500">釘選最多 6 個常用工具，開啟首頁即可直達。</p>
+        </div>
+        <button id="edit-fav-btn" type="button" class="text-xs text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50 px-3 py-1 rounded-md transition-colors">
+          編輯捷徑
+        </button>
+      </div>
+      <div id="favorites-grid" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5"></div>
+    </section>
+
     <!-- Main Split: Left 8 Cols App Cards + Right 4 Cols AI Advisor -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <div class="lg:col-span-8 space-y-4">
-        <!-- Scope Toggle + Lightweight Filter Bar -->
+        <!-- Scope Toggle + Lightweight Filter Bar + View Toggle -->
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-1.5" id="bu-filters">
             <button data-bu="all" class="bu-btn bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md font-medium">全部</button>
@@ -2193,7 +2309,13 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             <button data-bu="裕隆集團總部" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">集團共用</button>
             <button data-bu="__private__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md border border-slate-200">我的私有工具（${privateArtifacts.length}）</button>
           </div>
-          <input id="search-input" type="text" placeholder="搜尋應用..." class="text-xs border border-slate-200 bg-white rounded-md px-3 py-1.5 w-44 focus:outline-none focus:border-slate-400" />
+          <div class="flex items-center gap-2">
+            <input id="search-input" type="text" placeholder="搜尋應用或作者..." class="text-xs border border-slate-200 bg-white rounded-md px-3 py-1.5 w-40 focus:outline-none focus:border-slate-400" />
+            <div class="inline-flex rounded-md border border-slate-200 bg-white p-0.5 text-[11px]" role="group" aria-label="檢視切換">
+              <button id="view-card-btn" type="button" class="px-2.5 py-1 rounded bg-slate-900 text-white font-medium">卡片</button>
+              <button id="view-list-btn" type="button" class="px-2.5 py-1 rounded text-slate-600 hover:text-slate-900">列表</button>
+            </div>
+          </div>
         </div>
 
         <div id="cards-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
@@ -2225,6 +2347,24 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     </div>
   </div>
 
+  <!-- Favorites Picker Modal -->
+  <div id="fav-modal" class="hidden fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl border border-slate-200 shadow-lg w-full max-w-lg overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">編輯我的最愛</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">從清單勾選最多 6 個常用應用作為首頁捷徑。</p>
+        </div>
+        <span id="fav-count-label" class="text-xs font-mono text-slate-600">0 / 6</span>
+      </div>
+      <div id="fav-picker-list" class="p-4 max-h-80 overflow-y-auto space-y-2"></div>
+      <div class="px-5 py-3 border-t border-slate-100 flex items-center justify-end gap-2 bg-slate-50/70">
+        <button id="fav-cancel-btn" type="button" class="text-xs text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-md border border-slate-200 bg-white">取消</button>
+        <button id="fav-save-btn" type="button" class="text-xs text-white font-medium px-4 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800">儲存捷徑</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const APPS = ${JSON.stringify(apps)};
     const PRIVATE_APPS = ${JSON.stringify(
@@ -2232,63 +2372,218 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         id: a.id,
         title: a.title,
         bu: `${a.business_unit || '個人'}・個人私有`,
+        author: authorMap[a.id] || '本人',
         desc: a.description || '個人專用 AI 工具，免審核即可直接使用。',
         url: `http://localhost:13000/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
       })),
     )};
+    const ALL_SELECTABLE = [...APPS, ...PRIVATE_APPS];
+    const SERVER_FAVORITES = ${JSON.stringify(savedFavorites)};
     const IS_LOGGED_IN = ${JSON.stringify(Boolean(authUser))};
     const ADVISOR_PROMPT = ${JSON.stringify(advisorSystemPrompt)};
+    const FAV_STORAGE_KEY = 'yulon_ai_hub_favorites_v1';
+    const VIEW_STORAGE_KEY = 'yulon_ai_hub_view_v1';
+
     let currentBu = 'all';
+    let viewMode = (function() {
+      try { return localStorage.getItem(VIEW_STORAGE_KEY) === 'list' ? 'list' : 'card'; } catch { return 'card'; }
+    })();
+    let favoriteIds = (function() {
+      if (Array.isArray(SERVER_FAVORITES) && SERVER_FAVORITES.length > 0) return SERVER_FAVORITES.slice(0, 6);
+      try {
+        const local = JSON.parse(localStorage.getItem(FAV_STORAGE_KEY) || '[]');
+        if (Array.isArray(local)) return local.slice(0, 6);
+      } catch {}
+      return [];
+    })();
+    let draftFavIds = [];
+
+    function escHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function renderFavorites() {
+      const container = document.getElementById('favorites-grid');
+      const byId = new Map(ALL_SELECTABLE.map(a => [a.id, a]));
+      const validIds = favoriteIds.filter(id => byId.has(id)).slice(0, 6);
+      const slots = [];
+      for (let i = 0; i < 6; i++) {
+        const id = validIds[i];
+        if (id) {
+          const app = byId.get(id);
+          slots.push(\`
+            <a href="\${app.url}" target="_blank" rel="noreferrer" class="group bg-slate-50/70 hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2.5 flex flex-col justify-between min-h-[64px] transition-colors">
+              <div class="text-xs font-semibold text-slate-900 truncate group-hover:text-[#D5001C]">\${escHtml(app.title)}</div>
+              <div class="text-[10px] text-slate-500 truncate mt-1">\${escHtml(app.bu)}</div>
+            </a>
+          \`);
+        } else {
+          slots.push(\`
+            <button type="button" onclick="openFavModal()" class="border border-dashed border-slate-200 hover:border-slate-400 rounded-lg px-3 py-2.5 text-[11px] text-slate-400 hover:text-slate-600 flex items-center justify-center min-h-[64px] transition-colors">
+              + 加入應用
+            </button>
+          \`);
+        }
+      }
+      container.innerHTML = slots.join('');
+    }
+
+    function renderFavPicker() {
+      document.getElementById('fav-count-label').textContent = draftFavIds.length + ' / 6';
+      const listEl = document.getElementById('fav-picker-list');
+      listEl.innerHTML = ALL_SELECTABLE.map(app => {
+        const checked = draftFavIds.includes(app.id);
+        const disabled = !checked && draftFavIds.length >= 6;
+        return \`
+          <label class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg border cursor-pointer \${checked ? 'border-slate-900 bg-slate-50' : 'border-slate-200 hover:bg-slate-50/60'} \${disabled ? 'opacity-50 cursor-not-allowed' : ''}">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <input type="checkbox" class="fav-checkbox accent-slate-900" value="\${escHtml(app.id)}" \${checked ? 'checked' : ''} \${disabled ? 'disabled' : ''} />
+              <div class="min-w-0">
+                <div class="text-xs font-semibold text-slate-900 truncate">\${escHtml(app.title)}</div>
+                <div class="text-[11px] text-slate-500 truncate">\${escHtml(app.bu)} · 作者：\${escHtml(app.author)}</div>
+              </div>
+            </div>
+          </label>
+        \`;
+      }).join('');
+      listEl.querySelectorAll('.fav-checkbox').forEach(cb => {
+        cb.addEventListener('change', () => {
+          const val = cb.value;
+          if (cb.checked) {
+            if (draftFavIds.length < 6 && !draftFavIds.includes(val)) draftFavIds.push(val);
+          } else {
+            draftFavIds = draftFavIds.filter(x => x !== val);
+          }
+          renderFavPicker();
+        });
+      });
+    }
+
+    function openFavModal() {
+      draftFavIds = [...favoriteIds];
+      renderFavPicker();
+      document.getElementById('fav-modal').classList.remove('hidden');
+    }
+    window.openFavModal = openFavModal;
+
+    function closeFavModal() {
+      document.getElementById('fav-modal').classList.add('hidden');
+    }
+
+    document.getElementById('edit-fav-btn').addEventListener('click', openFavModal);
+    document.getElementById('fav-cancel-btn').addEventListener('click', closeFavModal);
+    document.getElementById('fav-save-btn').addEventListener('click', async () => {
+      favoriteIds = draftFavIds.slice(0, 6);
+      try { localStorage.setItem(FAV_STORAGE_KEY, JSON.stringify(favoriteIds)); } catch {}
+      renderFavorites();
+      closeFavModal();
+      try {
+        await fetch('http://localhost:13000/main/api/ai-hub/marketplace/favorites', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ app_ids: favoriteIds }),
+        });
+      } catch {}
+    });
+
+    function updateViewButtons() {
+      const cBtn = document.getElementById('view-card-btn');
+      const lBtn = document.getElementById('view-list-btn');
+      if (viewMode === 'card') {
+        cBtn.className = 'px-2.5 py-1 rounded bg-slate-900 text-white font-medium';
+        lBtn.className = 'px-2.5 py-1 rounded text-slate-600 hover:text-slate-900';
+      } else {
+        lBtn.className = 'px-2.5 py-1 rounded bg-slate-900 text-white font-medium';
+        cBtn.className = 'px-2.5 py-1 rounded text-slate-600 hover:text-slate-900';
+      }
+    }
+
+    function renderItems(items, actionLabel) {
+      const grid = document.getElementById('cards-grid');
+      if (viewMode === 'list') {
+        grid.className = 'flex flex-col gap-2';
+        grid.innerHTML = items.map(a => \`
+          <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors">
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-sm font-bold text-slate-900">\${escHtml(a.title)}</h2>
+                <span class="text-[11px] text-slate-500">\${escHtml(a.bu)}</span>
+                <span class="text-[11px] text-slate-400">作者：\${escHtml(a.author)}</span>
+              </div>
+              <p class="text-xs text-slate-600 truncate">\${escHtml(a.desc)}</p>
+            </div>
+            <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md shrink-0 transition-colors">
+              \${actionLabel}
+            </a>
+          </div>
+        \`).join('');
+        return;
+      }
+
+      grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
+      grid.innerHTML = items.map(a => \`
+        <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-colors">
+          <div class="space-y-2">
+            <div class="text-[11px] text-slate-500">\${escHtml(a.bu)}</div>
+            <h2 class="text-sm font-bold text-slate-900">\${escHtml(a.title)}</h2>
+            <p class="text-xs text-slate-600 leading-relaxed">\${escHtml(a.desc)}</p>
+          </div>
+          <div class="pt-4 mt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+            <span class="text-[11px] text-slate-500">作者：\${escHtml(a.author)}</span>
+            <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md transition-colors">
+              \${actionLabel}
+            </a>
+          </div>
+        </div>
+      \`).join('');
+    }
 
     function renderCards() {
       const q = (document.getElementById('search-input').value || '').trim().toLowerCase();
       const grid = document.getElementById('cards-grid');
       if (currentBu === '__private__') {
         if (!IS_LOGGED_IN) {
+          grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
           grid.innerHTML = '<div class="col-span-2 bg-white border border-slate-200 rounded-xl p-6 text-center space-y-2"><div class="text-xs font-semibold text-slate-800">登入企業帳號以檢視個人私有工具</div><div class="text-[11px] text-slate-500">個人私有工具僅建立者本人可見，不公開於集團市集。</div><a href="http://localhost:13000/main/ai-studio" target="_blank" rel="noreferrer" class="inline-block mt-2 bg-slate-900 hover:bg-slate-800 text-white text-xs px-3.5 py-1.5 rounded-md">前往登入與建立</a></div>';
           return;
         }
-        const filteredPriv = PRIVATE_APPS.filter(a => !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q));
-        grid.innerHTML = filteredPriv.map(a => \`
-          <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-colors">
-            <div class="space-y-2">
-              <div class="text-[11px] text-slate-500">\${a.bu}</div>
-              <h2 class="text-sm font-bold text-slate-900">\${a.title}</h2>
-              <p class="text-xs text-slate-600 leading-relaxed">\${a.desc}</p>
-            </div>
-            <div class="pt-4 mt-3 border-t border-slate-100 flex justify-end">
-              <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md transition-colors">
-                開啟私有工具
-              </a>
-            </div>
-          </div>
-        \`).join('') || '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">尚無個人私有工具，可點右上角「+ 建立 AI 工具」建立個人專用工具。</div>';
+        const filteredPriv = PRIVATE_APPS.filter(a => !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.author.toLowerCase().includes(q));
+        if (filteredPriv.length === 0) {
+          grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
+          grid.innerHTML = '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">尚無個人私有工具，可點右上角「+ 建立 AI 工具」建立個人專用工具。</div>';
+          return;
+        }
+        renderItems(filteredPriv, '開啟私有工具');
         return;
       }
 
       const filtered = APPS.filter(a => {
         const matchBu = currentBu === 'all' || a.bu === currentBu;
-        const matchQ = !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.bu.toLowerCase().includes(q);
+        const matchQ = !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.bu.toLowerCase().includes(q) || a.author.toLowerCase().includes(q);
         return matchBu && matchQ;
       });
 
-      const cardsHtml = filtered.map(a => \`
-        <div class="bg-white border border-slate-200/80 hover:border-slate-300 rounded-xl p-4 flex flex-col justify-between transition-colors">
-          <div class="space-y-2">
-            <div class="text-[11px] text-slate-500">\${a.bu}</div>
-            <h2 class="text-sm font-bold text-slate-900">\${a.title}</h2>
-            <p class="text-xs text-slate-600 leading-relaxed">\${a.desc}</p>
-          </div>
-          <div class="pt-4 mt-3 border-t border-slate-100 flex justify-end">
-            <a href="\${a.url}" target="_blank" rel="noreferrer" class="bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium px-3.5 py-1.5 rounded-md transition-colors">
-              開啟工具
-            </a>
-          </div>
-        </div>
-      \`).join('');
-
-      grid.innerHTML = cardsHtml || '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">此事業體目前尚無對應應用</div>';
+      if (filtered.length === 0) {
+        grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
+        grid.innerHTML = '<div class="col-span-2 text-xs text-slate-400 py-8 text-center">此事業體目前尚無對應應用</div>';
+        return;
+      }
+      renderItems(filtered, '開啟工具');
     }
+
+    document.getElementById('view-card-btn').addEventListener('click', () => {
+      viewMode = 'card';
+      try { localStorage.setItem(VIEW_STORAGE_KEY, 'card'); } catch {}
+      updateViewButtons();
+      renderCards();
+    });
+    document.getElementById('view-list-btn').addEventListener('click', () => {
+      viewMode = 'list';
+      try { localStorage.setItem(VIEW_STORAGE_KEY, 'list'); } catch {}
+      updateViewButtons();
+      renderCards();
+    });
 
     document.querySelectorAll('.bu-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2301,6 +2596,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       });
     });
     document.getElementById('search-input').addEventListener('input', renderCards);
+    updateViewButtons();
+    renderFavorites();
     renderCards();
 
     const chatLog = document.getElementById('chat-log');
