@@ -265,7 +265,7 @@ export default function AiGatewayPage(): ReactElement {
         <Card className="lg:col-span-5">
           <CardHeader className="py-3 px-4 border-b border-slate-100">
             <CardTitle className="text-sm font-bold text-slate-900">
-              跨部門工單派發
+              跨部門工單派發測試
             </CardTitle>
           </CardHeader>
           <CardContent className="p-4 space-y-3">
@@ -337,7 +337,7 @@ export default function AiGatewayPage(): ReactElement {
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                子公司差異化擴充欄位（JSON，免修改核心資料表結構）
+                補充業務參數（選填，JSON 格式）
               </label>
               <textarea
                 rows={2}
@@ -355,7 +355,7 @@ export default function AiGatewayPage(): ReactElement {
               className="w-full bg-[#D5001C] hover:bg-[#B00017] text-white text-xs"
             >
               <PlayIcon className="w-4 h-4 mr-1.5" />
-              {running ? '閘道執行中（身分檢查 ➔ 參數表 ➔ Qwen ➔ 寫入）...' : '透過閘道執行 Action'}
+              {running ? '連線驗證與派工處理中...' : '執行連線測試與派工模擬'}
             </Button>
           </CardContent>
         </Card>

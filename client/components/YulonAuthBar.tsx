@@ -74,6 +74,10 @@ export function YulonAuthHeaderControls({
   user: YulonAuthUser | null;
   onLogout?: () => Promise<void>;
 }) {
+  const isEmbedded =
+    typeof window !== 'undefined' &&
+    (window.self !== window.top || new URLSearchParams(window.location.search).get('embed') === '1');
+
   return (
     <div className="flex flex-wrap items-center gap-2">
       {user && (
@@ -84,12 +88,14 @@ export function YulonAuthHeaderControls({
           <span className="text-slate-500">（{user.role_label}）</span>
         </div>
       )}
-      <a
-        href="http://localhost:13001"
-        className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-md border border-slate-200 bg-white transition-colors"
-      >
-        返回應用市集
-      </a>
+      {!isEmbedded && (
+        <a
+          href="http://localhost:13001"
+          className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-md border border-slate-200 bg-white transition-colors"
+        >
+          返回應用市集
+        </a>
+      )}
     </div>
   );
 }
@@ -106,16 +112,16 @@ export function YulonLoginGate({
     <div className="max-w-md mx-auto mt-10 bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4 text-center">
       <div className="flex items-center justify-center gap-2 text-slate-900">
         <LockIcon className="w-4 h-4 text-[#D5001C]" />
-        <h2 className="text-base font-bold">請先登入系統帳號</h2>
+        <h2 className="text-base font-bold">請先登入企業帳號</h2>
       </div>
       <p className="text-xs text-slate-500">
-        「{pageTitle}」已整合至系統統一身分認證，請登入後自動套用您的事業體與角色權限。
+        請先登入企業帳號以載入「{pageTitle}」的部門權限與個人工具（若已在主平台登入，請點擊下方按鈕完成本次連線驗證）。
       </p>
       <a
         href="/main/login"
         className="inline-flex items-center justify-center bg-[#D5001C] hover:bg-[#B00017] text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors"
       >
-        前往系統登入頁
+        前往登入
       </a>
     </div>
   );

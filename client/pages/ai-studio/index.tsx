@@ -164,6 +164,7 @@ export default function AiStudioPage(): ReactElement {
   const [kbDocs, setKbDocs] = useState<KbDocOption[]>([]);
 
   const [rightTab, setRightTab] = useState<'preview' | 'code'>('preview');
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [viewport, setViewport] = useState<'desktop' | 'tablet'>('desktop');
   const [previewKey, setPreviewKey] = useState<number>(0);
 
@@ -362,6 +363,10 @@ export default function AiStudioPage(): ReactElement {
   };
 
   const handleSubmitReview = async () => {
+    const confirmed = window.confirm(
+      `確定要將「${current.title}」送審並公開發佈至全集團應用市集嗎？請先確認內容未包含機敏個資或內部金鑰。`,
+    );
+    if (!confirmed) return;
     setSubmitting(true);
     try {
       const saved = await saveToDb(current);
@@ -583,12 +588,12 @@ export default function AiStudioPage(): ReactElement {
         </div>
       )}
 
-      {/* Saved Artifacts Selector Bar (Filtered by Row-Level Security) */}
+      {/* Saved AI Tools Selector Bar */}
       <Card>
         <CardContent className="p-3">
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-semibold text-slate-700">
-              {activeUser.role === 'group-admin' ? '全集團' : activeUser.bu} 可見的 Web Artifacts（共 {artifacts.length} 個）
+              {activeUser.role === 'group-admin' ? '全集團' : activeUser.bu} 可見的 AI 工具（共 {artifacts.length} 個）
             </span>
             <button
               type="button"
@@ -603,7 +608,7 @@ export default function AiStudioPage(): ReactElement {
             <div className="text-xs text-slate-500 py-2">載入工具清單中...</div>
           ) : artifacts.length === 0 ? (
             <div className="text-xs text-slate-500 py-2">
-              目前「{activeUser.bu}」尚無已儲存的工具（其他事業體工具已被資料列權限隔離）。請點擊「新增工具」開始建立。
+              目前「{activeUser.bu}」尚無已儲存的工具，請點擊「新增」開始建立。
             </div>
           ) : (
             <div className="flex flex-wrap gap-2">
@@ -657,34 +662,35 @@ export default function AiStudioPage(): ReactElement {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className="lg:col-span-5 space-y-4">
           <Card>
-            <CardHeader className="py-3 px-4 border-b border-slate-100">
+            <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
               <CardTitle className="text-sm font-bold text-slate-900">
-                步驟 1：基本資訊、配額與模型設定
+                步驟 1：基本資訊與公開設定
               </CardTitle>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showAdvanced;
+                  setShowAdvanced(next);
+                  if (!next && rightTab === 'code') setRightTab('preview');
+                }}
+                className="text-[11px] text-slate-500 hover:text-slate-900 underline"
+              >
+                {showAdvanced ? '收合進階設定' : '進階設定'}
+              </button>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">工具名稱</label>
-                  <Input
-                    value={current.title}
-                    onChange={(e) => setCurrent({ ...current, title: e.target.value })}
-                    className="h-8 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">網址識別碼</label>
-                  <Input
-                    value={current.id}
-                    onChange={(e) => setCurrent({ ...current, id: e.target.value })}
-                    className="h-8 text-xs font-mono"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">工具名稱</label>
+                <Input
+                  value={current.title}
+                  onChange={(e) => setCurrent({ ...current, title: e.target.value })}
+                  className="h-8 text-xs"
+                />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">所屬事業體</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">所屬單位</label>
                   <select
                     value={activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu}
                     disabled={activeUser.role !== 'group-admin'}
@@ -698,34 +704,6 @@ export default function AiStudioPage(): ReactElement {
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">綁定模型</label>
-                  <select
-                    value={current.model}
-                    onChange={(e) => setCurrent({ ...current, model: e.target.value })}
-                    className="w-full h-8 text-xs font-mono border border-slate-200 rounded-md px-2 bg-white"
-                  >
-                    {models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">每日呼叫上限</label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={current.daily_quota ?? 50}
-                    onChange={(e) => setCurrent({ ...current, daily_quota: Number(e.target.value || 50) })}
-                    className="h-8 text-xs font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">可見範圍與發佈模式</label>
                   <select
@@ -745,22 +723,61 @@ export default function AiStudioPage(): ReactElement {
                     <option value="public">公開發佈（須經審核上架至應用市集）</option>
                   </select>
                 </div>
-                <div className="flex items-end">
-                  <div className="w-full text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-1.5">
-                    {activeUser.role === 'member'
-                      ? '一般同仁帳號自動鎖定為「個人私有」，不影響集團市集。'
-                      : isPrivateTool
-                        ? '私有工具儲存後即可透過專屬連結使用。'
-                        : '公開工具需經主管核准後方可上架市集。'}
-                  </div>
-                </div>
               </div>
 
-              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2 flex flex-wrap justify-between gap-2">
-                <span>維護人：{current.owner_email || activeUser.email}</span>
-                <span>今日用量：{current.daily_calls ?? 0} / {current.daily_quota ?? 50}</span>
-                <span>90 天覆核日：{isPrivateTool ? '私有免覆核' : (current.expires_at || '尚未發佈')}</span>
-              </div>
+              <p className="text-[11px] text-slate-500">
+                {activeUser.role === 'member'
+                  ? '目前帳號預設建立「個人私有」工具，儲存後即可立即使用。'
+                  : isPrivateTool
+                    ? '私有工具儲存後即可透過專屬連結使用，不開放予其他同仁。'
+                    : '公開工具須送交主管審核後方可上架至集團應用市集。'}
+              </p>
+
+              {showAdvanced && (
+                <div className="pt-3 border-t border-slate-100 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">工具識別碼</label>
+                      <Input
+                        value={current.id}
+                        onChange={(e) => setCurrent({ ...current, id: e.target.value })}
+                        className="h-8 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">AI 模型</label>
+                      <select
+                        value={current.model}
+                        onChange={(e) => setCurrent({ ...current, model: e.target.value })}
+                        className="w-full h-8 text-xs font-mono border border-slate-200 rounded-md px-2 bg-white"
+                      >
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">每日呼叫上限</label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={current.daily_quota ?? 50}
+                        onChange={(e) => setCurrent({ ...current, daily_quota: Number(e.target.value || 50) })}
+                        className="h-8 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-500 flex flex-wrap justify-between gap-2">
+                    <span>維護人：{current.owner_email || activeUser.email}</span>
+                    <span>今日用量：{current.daily_calls ?? 0} / {current.daily_quota ?? 50}</span>
+                    <span>90 天覆核日：{isPrivateTool ? '私有免覆核' : (current.expires_at || '尚未發佈')}</span>
+                  </div>
+                </div>
+              )}
+
               {current.review_note && (
                 <div className="text-[11px] text-slate-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-1.5">
                   審核備註：{current.review_note}
@@ -799,14 +816,17 @@ export default function AiStudioPage(): ReactElement {
                 spellCheck={false}
                 value={current.system_prompt}
                 onChange={(e) => setCurrent({ ...current, system_prompt: e.target.value })}
-                placeholder="貼上部門 SOP、回答紅線或業務規則（禁止填入身分證字號、卡號或 API 金鑰）..."
+                placeholder="輸入部門作業規範、回答原則或語氣要求..."
                 className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
               />
+              <p className="text-[11px] text-slate-500">
+                資安規範：請勿在指令中貼入身分證字號、客戶卡號、帳號密碼或任何 API 金鑰。
+              </p>
 
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-700">
-                    掛載 RAG 知識庫依據（已選 {selectedKbIds.length} 份）
+                    參考知識庫文件（已選 {selectedKbIds.length} 份）
                   </span>
                   <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
                     管理知識庫
@@ -890,7 +910,7 @@ export default function AiStudioPage(): ReactElement {
                 className="w-full bg-slate-900 hover:bg-slate-800 text-white text-xs"
               >
                 <Wand2Icon className="w-4 h-4 mr-1.5" />
-                {generating ? '正在生成 HTML Canvas...' : '以自然語言生成 / 更新介面'}
+                {generating ? '正在生成工具介面...' : '以自然語言生成 / 更新介面'}
               </Button>
             </CardContent>
           </Card>
@@ -913,20 +933,22 @@ export default function AiStudioPage(): ReactElement {
                   <EyeIcon className="w-3.5 h-3.5" />
                   介面預覽
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setRightTab('code')}
-                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md ${
-                    rightTab === 'code'
-                      ? 'bg-white text-slate-900 shadow-sm border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Code2Icon className="w-3.5 h-3.5" />
-                  進階程式碼
-                </button>
+                {showAdvanced && (
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('code')}
+                    className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md ${
+                      rightTab === 'code'
+                        ? 'bg-white text-slate-900 shadow-sm border border-slate-200'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Code2Icon className="w-3.5 h-3.5" />
+                    進階程式碼
+                  </button>
+                )}
                 <Badge variant={current.status === 'published' ? 'default' : 'secondary'} className="text-[11px]">
-                  {statusLabel(current.status)}
+                  {statusLabel(current.status, current.visibility)}
                 </Badge>
               </div>
 
@@ -984,9 +1006,9 @@ export default function AiStudioPage(): ReactElement {
                   />
                 ) : (
                   <div className="flex flex-col items-center justify-center text-center p-8 text-slate-500 space-y-2">
-                    <p className="text-sm font-semibold text-slate-700">尚未生成 Canvas 畫面</p>
+                    <p className="text-sm font-semibold text-slate-700">尚未生成工具介面</p>
                     <p className="text-xs max-w-sm">
-                      請在左側填寫提示詞與畫面需求，再點擊「生成工具介面」即可於此即時預覽。
+                      請在左側填寫指令規則與畫面需求，再點擊「以自然語言生成 / 更新介面」即可於此即時預覽。
                     </p>
                   </div>
                 )

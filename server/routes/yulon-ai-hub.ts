@@ -87,9 +87,8 @@ function buildStarterArtifactHtml(params: {
           <span class="inline-block w-2 h-2 rounded-full bg-[#D5001C]"></span>
           <h1 class="text-base font-bold text-slate-900">${safeTitle}</h1>
         </div>
-        <p class="text-xs text-slate-500 mt-1">${safeBu} | 模型：${params.model}</p>
+        <p class="text-xs text-slate-500 mt-1">${safeBu}</p>
       </div>
-      <span class="text-[11px] font-mono bg-slate-50 border border-slate-200 text-slate-600 px-2.5 py-1 rounded-md">Web Artifact</span>
     </header>
 
     <main class="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -157,7 +156,7 @@ function buildStarterArtifactHtml(params: {
       runBtn.disabled = true;
       runBtn.textContent = '模型推論中...';
       statusBar.classList.add('hidden');
-      outputArea.textContent = '正在連線至裕隆 Qwen 3.8 端點，請稍候...';
+      outputArea.textContent = '正在生成回覆，請稍候...';
 
       try {
         const apiEndpoint = (window.location.origin && window.location.origin !== 'null')
@@ -327,12 +326,12 @@ function ensureArtifactsTable(db: DatabaseSync) {
     {
       id: 'hq-digital-proposal-brief',
       title: '跨事業體 AI 提案價值與 ROI 初評器',
-      description: '依業務場景、現行工時與預算區間，產出高階決策商業效益評估與 90 天 PoC 檢核點',
+      description: '依業務場景、現行工時與預算區間，產出高階決策商業效益評估與 90 天階段性導入檢核點',
       business_unit: '數位發展處',
       owner_email: 'seed.digital@yulon-group.com',
       model: 'qwen3.8-27b',
       system_prompt:
-        '你是裕隆集團數位發展處資深 AI 產品經理，全程使用臺灣繁體中文且禁止使用 Emoji。\n請採結論先行架構，依輸入之業務場景、現行工時與預算區間輸出：\n1. 核心商業價值與預估工時節省效益。\n2. 實施前置依賴與潛在風險（資料品質、組織採用阻力）。\n3. 90 天 PoC 里程碑與明確停損標準。',
+        '你是裕隆集團數位發展處資深 AI 產品經理，全程使用臺灣繁體中文且禁止使用 Emoji。\n請採結論先行架構，依輸入之業務場景、現行工時與預算區間輸出：\n1. 核心商業價值與預估工時節省效益。\n2. 實施前置依賴與潛在風險（資料品質、組織採用阻力）。\n3. 90 天階段性導入里程碑與明確停損標準。',
       ui_prompt: '左側輸入提案事業體、業務痛點、現行投入工時與預估預算，右側產出高階提案初評報告並附一鍵複製按鈕。',
     },
     {
@@ -1370,7 +1369,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       runBtn.disabled = true;
       runBtn.textContent = '模型推論中...';
       statusBar.classList.add('hidden');
-      outputArea.textContent = '正在連線至裕隆 Qwen 3.8 端點，請稍候...';
+      outputArea.textContent = '正在生成回覆，請稍候...';
 
       try {
         const apiUrl = (window.location.origin && window.location.origin !== 'null')
@@ -1587,7 +1586,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
               generatedBy: `${usedModel} (JSON Blueprint Compiler)`,
               fieldCount: fieldList.length,
               html_code: compiledHtml,
-              notice: `已由集團算力 ${usedModel} 依你的自然語言規劃解析出 ${fieldList.length} 個客製欄位並編譯完成單檔 HTML Canvas。`,
+              notice: `已依你的需求完成「${title}」介面生成，請於右側直接預覽並互動測試。`,
             });
           }
         }
@@ -2360,8 +2359,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         <div class="text-2xl font-bold font-mono text-slate-900 mt-1">${expiringSoonCount}</div>
       </div>
       <div class="bg-white rounded-xl px-4 py-3.5 border border-slate-200/80">
-        <div class="text-[11px] text-slate-500">集團標準資產與派工</div>
-        <div class="text-sm font-bold font-mono text-slate-900 mt-2.5">${totalAssets} 項資產 · ${nb2WorkOrders} 筆工單</div>
+        <div class="text-[11px] text-slate-500">已掛載知識文件</div>
+        <div class="text-2xl font-bold font-mono text-slate-900 mt-1">${kbCount}</div>
       </div>
     </div>
 
@@ -2382,23 +2381,25 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     <!-- Main Split: Left 8 Cols App Cards + Right 4 Cols AI Advisor -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <div class="lg:col-span-8 space-y-4">
-        <!-- HQ Pilot Departments + Cross-BU Filter Bar + View Toggle -->
+        <!-- Clean 4-Tab Scope + Unit Dropdown + Search + View Toggle -->
         <div class="space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-1.5" id="bu-filters">
-              <span class="text-[11px] text-slate-400 mr-0.5">總管理處</span>
               <button data-bu="all" class="bu-btn bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md font-medium">全部</button>
-              <button data-bu="數位發展處" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">數位發展處</button>
-              <button data-bu="資訊暨資安處" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">資訊暨資安處</button>
-              <button data-bu="人資處" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">人資處</button>
-              <span class="text-[11px] text-slate-300 mx-1">|</span>
-              <span class="text-[11px] text-slate-400 mr-0.5">跨事業體</span>
-              <button data-bu="格上租車" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">格上租車</button>
-              <button data-bu="裕電俥電" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕電俥電</button>
-              <button data-bu="裕融企業" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕融企業</button>
-              <button data-bu="裕日車" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">裕日車</button>
-              <button data-bu="裕隆集團總部" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">集團共用</button>
-              <button data-bu="__private__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md border border-slate-200">我的私有工具（${privateArtifacts.length}）</button>
+              <button data-bu="__hq__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">總管理處</button>
+              <button data-bu="__cross__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">跨事業體</button>
+              <button data-bu="__private__" class="bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md">我的私有（${privateArtifacts.length}）</button>
+              <select id="bu-select" class="text-xs border border-slate-200 bg-white text-slate-700 rounded-md px-2.5 py-1.5 focus:outline-none focus:border-slate-400">
+                <option value="">依單位篩選...</option>
+                <option value="數位發展處">數位發展處</option>
+                <option value="資訊暨資安處">資訊暨資安處</option>
+                <option value="人資處">人資處</option>
+                <option value="裕隆集團總部">集團共用</option>
+                <option value="格上租車">格上租車</option>
+                <option value="裕電俥電">裕電俥電</option>
+                <option value="裕融企業">裕融企業</option>
+                <option value="裕日車">裕日車</option>
+              </select>
             </div>
             <div class="flex items-center gap-2">
               <input id="search-input" type="text" placeholder="搜尋應用或作者..." class="text-xs border border-slate-200 bg-white rounded-md px-3 py-1.5 w-40 focus:outline-none focus:border-slate-400" />
@@ -2417,18 +2418,18 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       <!-- Right 4 Cols: Clean AI Advisor -->
       <div class="lg:col-span-4 bg-white border border-slate-200/80 rounded-xl overflow-hidden flex flex-col h-[520px]">
         <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
-          <div class="text-xs font-bold text-slate-900">裕隆 AI 資產顧問</div>
+          <div class="text-xs font-bold text-slate-900">總管理處 AI 助理</div>
           <span class="text-[11px] text-emerald-700 flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block"></span>線上服務</span>
         </div>
 
         <div id="chat-log" class="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50/50 text-xs">
           <div class="text-slate-700 leading-relaxed">
-            你可以直接詢問目前市集有哪些工具、比較各事業體的審批門檻，或請我協助草擬部門提示詞。
+            你可以直接詢問目前市集有哪些工具、比較各單位審批門檻，或請我協助草擬部門指令。
           </div>
           <div class="space-y-1.5 pt-1">
-            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">比較格上租車、裕電俥電、裕融企業的審批門檻</button>
-            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">摘要目前市集已發佈的 AI 應用與適用對象</button>
-            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">幫裕日車營業課草擬新車交車關懷話術提示詞</button>
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">盤點數位發展處、資訊暨資安處、人資處現有共享工具</button>
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">比較各事業體工單審批門檻與權限規範</button>
+            <button type="button" class="quick-q w-full text-left text-[11px] bg-white hover:bg-slate-100 border border-slate-200/80 rounded-lg px-3 py-2 text-slate-700">協助草擬一份人資面談評核表提示詞</button>
           </div>
         </div>
 
@@ -2632,8 +2633,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       \`).join('');
     }
 
+    const HQ_BUS = ['數位發展處', '資訊暨資安處', '人資處'];
     const DEPT_SUMMARIES = {
-      '數位發展處': '數位發展處 Hub：專注集團 AI 提案評估、PoC 價值驗證與跨事業體數位轉型工具建置。',
+      '__hq__': '總管理處試點專區：涵蓋數位發展處、資訊暨資安處與人資處日常工作流工具。',
+      '數位發展處': '數位發展處 Hub：專注集團 AI 提案評估、專案價值驗證與跨事業體數位轉型工具建置。',
       '資訊暨資安處': '資訊暨資安處 Hub：專注系統架構審查、資安風險分級、個資合規檢核與維運自動化。',
       '人資處': '人資處 Hub：專注招募職缺優化、結構化面試評核、人才培訓與規章制度問答。',
     };
@@ -2653,7 +2656,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       if (currentBu === '__private__') {
         if (!IS_LOGGED_IN) {
           grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-4';
-          grid.innerHTML = '<div class="col-span-2 bg-white border border-slate-200 rounded-xl p-6 text-center space-y-2"><div class="text-xs font-semibold text-slate-800">登入企業帳號以檢視個人私有工具</div><div class="text-[11px] text-slate-500">個人私有工具僅建立者本人可見，不公開於集團市集。</div><a href="http://localhost:13000/main/ai-studio" target="_blank" rel="noreferrer" class="inline-block mt-2 bg-slate-900 hover:bg-slate-800 text-white text-xs px-3.5 py-1.5 rounded-md">前往登入與建立</a></div>';
+          grid.innerHTML = '<div class="col-span-2 bg-white border border-slate-200 rounded-xl p-6 text-center space-y-2"><div class="text-xs font-semibold text-slate-800">登入企業帳號以檢視個人私有工具</div><div class="text-[11px] text-slate-500">個人私有工具僅建立者本人可見，不公開於集團市集。</div><a href="http://localhost:13000/main/ai-studio?embed=1" target="_blank" rel="noreferrer" class="inline-block mt-2 bg-slate-900 hover:bg-slate-800 text-white text-xs px-3.5 py-1.5 rounded-md">前往登入與建立</a></div>';
           return;
         }
         const filteredPriv = PRIVATE_APPS.filter(a => !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.author.toLowerCase().includes(q));
@@ -2667,7 +2670,14 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       }
 
       const filtered = APPS.filter(a => {
-        const matchBu = currentBu === 'all' || a.bu === currentBu;
+        const matchBu =
+          currentBu === 'all'
+            ? true
+            : currentBu === '__hq__'
+              ? HQ_BUS.includes(a.bu)
+              : currentBu === '__cross__'
+                ? !HQ_BUS.includes(a.bu)
+                : a.bu === currentBu;
         const matchQ = !q || a.title.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.bu.toLowerCase().includes(q) || a.author.toLowerCase().includes(q);
         return matchBu && matchQ;
       });
@@ -2693,9 +2703,11 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       renderCards();
     });
 
+    const buSelectEl = document.getElementById('bu-select');
     document.querySelectorAll('.bu-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         currentBu = btn.getAttribute('data-bu') || 'all';
+        if (buSelectEl) buSelectEl.value = '';
         document.querySelectorAll('.bu-btn').forEach(b => {
           b.className = 'bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md';
         });
@@ -2703,6 +2715,18 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         renderCards();
       });
     });
+    if (buSelectEl) {
+      buSelectEl.addEventListener('change', () => {
+        const val = buSelectEl.value;
+        currentBu = val || 'all';
+        document.querySelectorAll('.bu-btn').forEach(b => {
+          b.className = (!val && b.getAttribute('data-bu') === 'all')
+            ? 'bu-btn bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md font-medium'
+            : 'bu-btn bg-white text-slate-600 hover:bg-slate-100 text-xs px-3 py-1.5 rounded-md';
+        });
+        renderCards();
+      });
+    }
     document.getElementById('search-input').addEventListener('input', renderCards);
     updateViewButtons();
     renderFavorites();

@@ -20,6 +20,14 @@ if (!container) {
   throw new Error('Missing application root element.');
 }
 
+// Enable embed mode when loaded inside NocoBase 2 iframe or with ?embed=1
+if (typeof window !== 'undefined') {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('embed') === '1' || window.self !== window.top) {
+    document.documentElement.dataset.embed = '1';
+  }
+}
+
 // Scrollbars show only while their element scrolls (client/styles.css).
 revealScrollbarsWhileScrolling();
 
