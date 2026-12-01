@@ -27,6 +27,7 @@ interface PortalApp {
   title: string;
   bu: string;
   group: string;
+  visibility?: 'bu' | 'group' | 'private';
   author: string;
   desc: string;
   url: string;
@@ -963,7 +964,14 @@ function AppCollectionView({ apps, viewMode }: { apps: PortalApp[]; viewMode: 'c
                   {renderAppIcon(app.iconKey, 'w-4 h-4')}
                 </div>
                 <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-900 truncate">{app.title}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-slate-900 truncate">{app.title}</span>
+                    {app.visibility === 'bu' && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 shrink-0">
+                        單位限定
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[11px] text-slate-500 truncate">{app.desc}</div>
                 </div>
               </div>
@@ -999,7 +1007,16 @@ function AppCollectionView({ apps, viewMode }: { apps: PortalApp[]; viewMode: 'c
                 <p className="text-[11px] text-slate-500 leading-snug line-clamp-2">{app.desc}</p>
               </div>
             </div>
-            <div className="text-[10px] text-slate-400 text-right truncate">作者：{app.author}</div>
+            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+              {app.visibility === 'bu' ? (
+                <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 shrink-0">
+                  單位限定
+                </span>
+              ) : (
+                <span />
+              )}
+              <span className="truncate">作者：{app.author}</span>
+            </div>
           </div>
         );
         return app.external ? (

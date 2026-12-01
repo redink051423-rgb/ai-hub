@@ -263,6 +263,7 @@ function ensureArtifactsTable(db: DatabaseSync) {
     ['expires_at', "TEXT DEFAULT ''"],
     ['visibility', "TEXT DEFAULT 'public'"],
     ['kb_doc_ids', "TEXT DEFAULT '[]'"],
+    ['ui_spec_json', "TEXT DEFAULT ''"],
   ];
   for (const [col, def] of extraCols) {
     if (!existingCols.has(col)) {
@@ -801,18 +802,18 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       let rows: any[];
       if (user.role === 'group-admin') {
         rows = db
-          .prepare("SELECT * FROM ai_web_artifacts WHERE visibility = 'public' OR owner_email = ? ORDER BY updated_at DESC")
+          .prepare("SELECT * FROM ai_web_artifacts WHERE visibility != 'private' OR owner_email = ? ORDER BY updated_at DESC")
           .all(user.email);
       } else if (user.role === 'member') {
         rows = db
           .prepare(
-            "SELECT * FROM ai_web_artifacts WHERE (visibility = 'private' AND owner_email = ?) OR (visibility = 'public' AND status = 'published' AND (business_unit = ? OR business_unit = '裕隆集團總部')) ORDER BY updated_at DESC",
+            "SELECT * FROM ai_web_artifacts WHERE owner_email = ? OR (status = 'published' AND ((visibility = 'bu' AND business_unit = ?) OR visibility IN ('group', 'public') OR visibility IS NULL)) ORDER BY updated_at DESC",
           )
           .all(user.email, user.bu);
       } else {
         rows = db
           .prepare(
-            "SELECT * FROM ai_web_artifacts WHERE (visibility = 'private' AND owner_email = ?) OR (visibility = 'public' AND business_unit = ?) ORDER BY updated_at DESC",
+            "SELECT * FROM ai_web_artifacts WHERE (visibility = 'private' AND owner_email = ?) OR (visibility != 'private' AND (business_unit = ? OR (status = 'published' AND visibility IN ('group', 'public')))) ORDER BY updated_at DESC",
           )
           .all(user.email, user.bu);
       }
@@ -863,9 +864,17 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : '';
     const uiPrompt = typeof body.ui_prompt === 'string' ? body.ui_prompt : '';
     const dailyQuota = Math.max(1, Math.min(500, Number(body.daily_quota ?? 50)));
-    // General member accounts can only create/maintain personal private tools
-    const requestedVisibility = body.visibility === 'private' ? 'private' : 'public';
-    const visibility = user.role === 'member' ? 'private' : requestedVisibility;
+    const rawVis = typeof body.visibility === 'string' ? body.visibility.trim() : 'bu';
+    const requestedVisibility =
+      rawVis === 'private' ? 'private' : rawVis === 'group' || rawVis === 'public' ? 'group' : 'bu';
+    // General member accounts can create personal private tools or BU-scoped tools (submitted for BU review)
+    const visibility = user.role === 'member' && requestedVisibility === 'group' ? 'bu' : requestedVisibility;
+    const uiSpecJson =
+      typeof body.ui_spec_json === 'string'
+        ? body.ui_spec_json
+        : body.ui_spec && typeof body.ui_spec === 'object'
+          ? JSON.stringify(body.ui_spec)
+          : '';
     const kbDocIdsArr = Array.isArray(body.kb_doc_ids)
       ? body.kb_doc_ids.map((x: any) => String(x).trim()).filter(Boolean)
       : [];
@@ -883,7 +892,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           return c.json({ error: '越權攔截：無法修改其他同仁的個人私有工具' }, 403);
         }
         if (user.role === 'member' && existing.owner_email !== user.email) {
-          return c.json({ error: '權限不足：一般同仁僅可編輯自己建立的個人私有工具' }, 403);
+          return c.json({ error: '權限不足：一般同仁僅可編輯自己建立的工具' }, 403);
         }
         if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
           return c.json({ error: `越權攔截：無法修改其他事業體（${existing.business_unit}）的工具` }, 403);
@@ -901,8 +910,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
       db.prepare(`
         INSERT OR REPLACE INTO ai_web_artifacts
-        (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, created_at, updated_at, owner_email, reviewer_email, review_note, daily_quota, daily_calls, quota_date, expires_at, visibility, kb_doc_ids)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, created_at, updated_at, owner_email, reviewer_email, review_note, daily_quota, daily_calls, quota_date, expires_at, visibility, kb_doc_ids, ui_spec_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         rawId,
         title,
@@ -924,6 +933,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         existing?.expires_at || '',
         visibility,
         kbDocIdsJson,
+        uiSpecJson || existing?.ui_spec_json || '',
       );
 
       const saved = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(rawId);
@@ -962,9 +972,6 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   router.post('/ai-hub/artifacts/:id/submit-review', async (c) => {
     const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
-    if (user.role === 'member') {
-      return c.json({ error: '權限不足：一般同仁僅可建立個人私有工具，如需公開上架市集請洽所屬事業體 AI 種子窗口。' }, 403);
-    }
     const id = c.req.param('id');
     const now = new Date().toISOString();
     const db = getDb();
@@ -973,7 +980,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       const existing = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
       if (!existing) return c.json({ error: '請先儲存草稿後再提交審核' }, 404);
       if (existing.visibility === 'private') {
-        return c.json({ error: '此工具目前為「個人私有」，請先切換為「公開發布」並儲存後再提交審核。' }, 400);
+        return c.json({ error: '此工具目前為「個人私有」，請先切換為「僅限所屬單位」或「全集團共享」並儲存後再提交審核。' }, 400);
+      }
+      if (user.role === 'member' && (existing.visibility === 'group' || existing.visibility === 'public')) {
+        return c.json({ error: '權限不足：一般同仁僅可送審「僅限所屬單位」工具，全集團共享請洽所屬事業體 AI 種子窗口。' }, 403);
       }
       if (user.role !== 'group-admin' && existing.business_unit !== user.bu) {
         return c.json({ error: `越權攔截：無權提交 ${existing.business_unit} 的工具` }, 403);
@@ -1105,8 +1115,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     const db = getDb();
     try {
       ensureArtifactsTable(db);
-      const row = db.prepare('SELECT html_code, status, visibility, owner_email, expires_at FROM ai_web_artifacts WHERE id = ?').get(id) as
-        | { html_code?: string; status?: string; visibility?: string; owner_email?: string; expires_at?: string }
+      const row = db
+        .prepare('SELECT html_code, status, visibility, business_unit, owner_email, expires_at FROM ai_web_artifacts WHERE id = ?')
+        .get(id) as
+        | { html_code?: string; status?: string; visibility?: string; business_unit?: string; owner_email?: string; expires_at?: string }
         | undefined;
       if (!row || !row.html_code) {
         return c.html('<!DOCTYPE html><html lang="zh-TW"><body style="font-family:sans-serif;padding:40px;"><h2>找不到指定的 AI 工具</h2></body></html>', 404);
@@ -1125,6 +1137,13 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             '。請由事業體審核主管於 AI 工具建置中心核准後再開啟獨立網址。</p></body></html>',
           403,
         );
+      } else if (row.visibility === 'bu') {
+        if (!authUser || (authUser.role !== 'group-admin' && authUser.bu !== row.business_unit)) {
+          return c.html(
+            `<!DOCTYPE html><html lang="zh-TW"><body style="font-family:sans-serif;padding:40px;"><h2>此為所屬單位限定工具</h2><p>本工具僅開放「${row.business_unit || '所屬單位'}」同仁使用，請以所屬單位企業帳號登入。</p></body></html>`,
+            403,
+          );
+        }
       }
       c.header(
         'Content-Security-Policy',
@@ -1949,12 +1968,13 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     model: string;
     systemPrompt: string;
     spec: {
-      layout?: 'dashboard' | 'calculator' | 'wizard' | 'table' | 'split';
+      layout?: 'dashboard' | 'calculator' | 'file_analyzer' | 'checklist' | 'wizard' | 'table' | 'split';
       accent?: 'blue' | 'red' | 'emerald' | 'indigo';
       subtitle?: string;
       submit_label?: string;
       output_title?: string;
       cards?: Array<{ label: string; unit?: string; formula?: string }>;
+      checklist_items?: Array<{ id?: string; label: string; category?: string; required?: boolean }>;
       fields?: Array<{
         id: string;
         label: string;
@@ -1992,6 +2012,8 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     const safeTitle = esc(params.title);
     const safeBu = esc(params.businessUnit);
     const safeSub = esc(params.spec.subtitle || `${params.businessUnit} 互動式數位工具`);
+    const safeSubmitLabel = esc(params.spec.submit_label || '開始分析');
+    const safeOutputTitle = esc(params.spec.output_title || '分析結果');
     const accentMap = {
       blue: { bg: 'bg-sky-600 hover:bg-sky-700', text: 'text-sky-600', dot: 'bg-sky-600', ring: 'accent-sky-600' },
       red: { bg: 'bg-[#D5001C] hover:bg-[#B00017]', text: 'text-[#D5001C]', dot: 'bg-[#D5001C]', ring: 'accent-[#D5001C]' },
@@ -1999,6 +2021,238 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       indigo: { bg: 'bg-indigo-600 hover:bg-indigo-700', text: 'text-indigo-600', dot: 'bg-indigo-600', ring: 'accent-indigo-600' },
     };
     const ac = accentMap[params.spec.accent || 'blue'] || accentMap.blue;
+
+    if (layout === 'file_analyzer') {
+      const extraFieldsHtml = (params.spec.fields || [])
+        .map((f, idx) => {
+          const fid = esc(f.id || `f_${idx}`);
+          const flabel = esc(f.label || `條件 ${idx + 1}`);
+          if (f.type === 'select') {
+            const opts = (Array.isArray(f.options) && f.options.length > 0 ? f.options : ['標準審查', '重點摘要'])
+              .map((o) => `<option value="${esc(o)}">${esc(o)}</option>`)
+              .join('');
+            return `<div><label class="block text-xs font-semibold text-slate-700 mb-1">${flabel}</label><select data-field-label="${flabel}" class="w-full text-xs border border-slate-200 rounded-lg p-2 bg-white">${opts}</select></div>`;
+          }
+          return `<div><label class="block text-xs font-semibold text-slate-700 mb-1">${flabel}</label><input type="text" data-field-label="${flabel}" value="${esc(String(f.default ?? ''))}" class="w-full text-xs border border-slate-200 rounded-lg p-2" /></div>`;
+        })
+        .join('\n');
+
+      return `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen p-5" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-6xl mx-auto space-y-4">
+    <header class="bg-white border border-slate-200 rounded-xl px-5 py-4 flex items-center justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full ${ac.dot}"></span><h1 class="text-base font-bold text-slate-900">${safeTitle}</h1></div>
+        <p class="text-xs text-slate-500 mt-1">${safeBu} · ${safeSub}</p>
+      </div>
+      <span class="text-[11px] text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">檔案上傳解析工具</span>
+    </header>
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <section class="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1.5">上傳待分析檔案（PDF / DOCX / XLSX / CSV / TXT）</label>
+          <input id="file-input" type="file" accept=".pdf,.docx,.xlsx,.xls,.csv,.txt,.md" class="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-slate-100 file:text-slate-700 hover:file:bg-slate-200" />
+          <div id="file-status" class="text-[11px] text-slate-500 mt-1">尚未選擇檔案，亦可於下方直接貼上文字內容。</div>
+        </div>
+        ${extraFieldsHtml}
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">檔案內容摘要或補充說明</label>
+          <textarea id="doc-text" rows="8" placeholder="上傳檔案後將自動擷取文字至此，也可直接貼上內容..." class="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none"></textarea>
+        </div>
+        <button id="run-btn" type="button" class="w-full ${ac.bg} text-white text-xs font-medium py-2.5 rounded-lg">${safeSubmitLabel}</button>
+      </section>
+      <section class="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-2">
+          <h2 class="text-xs font-bold text-slate-800">${safeOutputTitle}</h2>
+          <div class="flex gap-1.5">
+            <button id="copy-btn" type="button" class="text-[11px] px-2.5 py-1 rounded border border-slate-200 hover:bg-slate-50">複製結果</button>
+            <button id="dl-btn" type="button" class="text-[11px] px-2.5 py-1 rounded border border-slate-200 hover:bg-slate-50">下載 .txt</button>
+          </div>
+        </div>
+        <div id="output-box" class="flex-1 min-h-[360px] text-xs text-slate-700 bg-slate-50 border border-slate-200/80 rounded-lg p-3.5 whitespace-pre-wrap leading-relaxed">請上傳檔案或輸入內容後點擊「${safeSubmitLabel}」。</div>
+      </section>
+    </div>
+  </div>
+  <script>
+    const base = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:13000';
+    document.getElementById('file-input').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const status = document.getElementById('file-status');
+      status.textContent = '正在解析檔案「' + file.name + '」...';
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const r = await fetch(base + '/main/api/ai-hub/parse-upload', { method: 'POST', body: fd });
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || '解析失敗');
+        document.getElementById('doc-text').value = j.text || '';
+        status.textContent = '已載入「' + file.name + '」（' + (j.text ? j.text.length : 0) + ' 字）';
+      } catch (err) {
+        status.textContent = '檔案解析失敗：' + err.message;
+      }
+    });
+    document.getElementById('run-btn').addEventListener('click', async () => {
+      const box = document.getElementById('output-box');
+      const extras = [];
+      document.querySelectorAll('[data-field-label]').forEach((el) => {
+        if (el.value) extras.push(el.getAttribute('data-field-label') + '：' + el.value);
+      });
+      const content = document.getElementById('doc-text').value.trim();
+      if (!content && extras.length === 0) { box.textContent = '請先上傳檔案或輸入分析內容。'; return; }
+      box.textContent = '正在分析中...';
+      try {
+        const r = await fetch(base + '/main/api/ai-hub/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            artifactId: ${JSON.stringify(params.id)},
+            model: ${JSON.stringify(params.model || 'qwen3.8-27b')},
+            systemPrompt: ${JSON.stringify(params.systemPrompt || '')},
+            prompt: (extras.length ? extras.join('\\n') + '\\n\\n' : '') + '待分析文件內容：\\n' + content + '\\n/no_think'
+          })
+        });
+        const j = await r.json();
+        box.textContent = j.reply || j.error || '未取得回應';
+      } catch (err) {
+        box.textContent = '連線異常：' + err.message;
+      }
+    });
+    document.getElementById('copy-btn').addEventListener('click', () => {
+      navigator.clipboard && navigator.clipboard.writeText(document.getElementById('output-box').textContent || '');
+    });
+    document.getElementById('dl-btn').addEventListener('click', () => {
+      const blob = new Blob([document.getElementById('output-box').textContent || ''], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = ${JSON.stringify(params.title || 'analysis')} + '.txt';
+      a.click();
+    });
+  </script>
+</body>
+</html>`;
+    }
+
+    if (layout === 'checklist') {
+      const rawItems =
+        Array.isArray(params.spec.checklist_items) && params.spec.checklist_items.length > 0
+          ? params.spec.checklist_items
+          : (params.spec.fields || []).length > 0
+            ? (params.spec.fields || []).map((f, i) => ({ id: f.id || `chk_${i}`, label: f.label, category: '檢核項目' }))
+            : [
+                { id: 'c1', label: '已確認資料不含機敏個資或未去識別化資訊', category: '資料合規' },
+                { id: 'c2', label: '已完成權限控管與作業程序確認', category: '流程檢核' },
+                { id: 'c3', label: '已具備異常應變或人工覆核機制', category: '風險控管' },
+              ];
+      const itemsHtml = rawItems
+        .map((it, idx) => {
+          const cid = esc(it.id || `chk_${idx}`);
+          const clabel = esc(it.label || `檢核項 ${idx + 1}`);
+          const cat = esc(it.category || '檢核');
+          return `<label class="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-100 cursor-pointer text-xs">
+            <input type="checkbox" data-chk-id="${cid}" data-chk-label="${clabel}" onchange="updateProgress()" class="mt-0.5 ${ac.ring}" />
+            <div class="flex-1 min-w-0">
+              <div class="font-medium text-slate-800">${clabel}</div>
+              <div class="text-[10px] text-slate-500 mt-0.5">${cat}</div>
+            </div>
+          </label>`;
+        })
+        .join('\n');
+
+      return `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen p-5" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-6xl mx-auto space-y-4">
+    <header class="bg-white border border-slate-200 rounded-xl px-5 py-4 flex items-center justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full ${ac.dot}"></span><h1 class="text-base font-bold text-slate-900">${safeTitle}</h1></div>
+        <p class="text-xs text-slate-500 mt-1">${safeBu} · ${safeSub}</p>
+      </div>
+      <div class="text-xs font-mono ${ac.text} bg-slate-100 px-3 py-1 rounded-full">完成度：<span id="prog-text">0 / ${rawItems.length}</span></div>
+    </header>
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <section class="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+        <h2 class="text-xs font-bold text-slate-800 border-b border-slate-100 pb-2">檢核項目清單</h2>
+        <div class="space-y-2 max-h-[340px] overflow-y-auto pr-1">${itemsHtml}</div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">補充說明或未符合原因</label>
+          <textarea id="chk-note" rows="3" placeholder="輸入本次檢核補充備註..." class="w-full text-xs border border-slate-200 rounded-lg p-2"></textarea>
+        </div>
+        <button id="run-btn" type="button" class="w-full ${ac.bg} text-white text-xs font-medium py-2.5 rounded-lg">${safeSubmitLabel}</button>
+      </section>
+      <section class="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-2">
+          <h2 class="text-xs font-bold text-slate-800">${safeOutputTitle}</h2>
+          <div class="flex gap-1.5">
+            <button id="copy-btn" type="button" class="text-[11px] px-2.5 py-1 rounded border border-slate-200 hover:bg-slate-50">複製結果</button>
+            <button id="dl-btn" type="button" class="text-[11px] px-2.5 py-1 rounded border border-slate-200 hover:bg-slate-50">下載 .txt</button>
+          </div>
+        </div>
+        <div id="output-box" class="flex-1 min-h-[360px] text-xs text-slate-700 bg-slate-50 border border-slate-200/80 rounded-lg p-3.5 whitespace-pre-wrap leading-relaxed">勾選左側檢核項目後，點擊「${safeSubmitLabel}」產出結構化審查結論。</div>
+      </section>
+    </div>
+  </div>
+  <script>
+    const total = ${rawItems.length};
+    function updateProgress() {
+      const checked = document.querySelectorAll('[data-chk-id]:checked').length;
+      document.getElementById('prog-text').textContent = checked + ' / ' + total;
+    }
+    const base = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:13000';
+    document.getElementById('run-btn').addEventListener('click', async () => {
+      const box = document.getElementById('output-box');
+      const doneList = [];
+      const todoList = [];
+      document.querySelectorAll('[data-chk-id]').forEach((el) => {
+        const lbl = el.getAttribute('data-chk-label') || '';
+        if (el.checked) doneList.push(lbl); else todoList.push(lbl);
+      });
+      const note = document.getElementById('chk-note').value.trim();
+      box.textContent = '正在產出檢核結論...';
+      try {
+        const r = await fetch(base + '/main/api/ai-hub/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            artifactId: ${JSON.stringify(params.id)},
+            model: ${JSON.stringify(params.model || 'qwen3.8-27b')},
+            systemPrompt: ${JSON.stringify(params.systemPrompt || '')},
+            prompt: '已通過檢核：' + (doneList.join('、') || '無') + '\\n未勾選項目：' + (todoList.join('、') || '無') + '\\n補充備註：' + (note || '無') + '\\n請產出檢核摘要、風險評估與後續待辦建議。 /no_think'
+          })
+        });
+        const j = await r.json();
+        box.textContent = j.reply || j.error || '未取得回應';
+      } catch (err) {
+        box.textContent = '連線異常：' + err.message;
+      }
+    });
+    document.getElementById('copy-btn').addEventListener('click', () => {
+      navigator.clipboard && navigator.clipboard.writeText(document.getElementById('output-box').textContent || '');
+    });
+    document.getElementById('dl-btn').addEventListener('click', () => {
+      const blob = new Blob([document.getElementById('output-box').textContent || ''], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = ${JSON.stringify(params.title || 'checklist')} + '.txt';
+      a.click();
+    });
+  </script>
+</body>
+</html>`;
+    }
     const fields =
       Array.isArray(params.spec.fields) && params.spec.fields.length > 0
         ? params.spec.fields
@@ -2144,7 +2398,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 </html>`;
   }
 
-  // Free-form SSE streaming generator & iterator (multi-layout + fast Qwen 3.8 streaming)
+  // Free-form SSE streaming generator & stateful iterator (5 layouts + Qwen 3.8 streaming)
   router.post('/ai-hub/artifacts/generate-stream', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `artifact-${Date.now()}`;
@@ -2155,23 +2409,43 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     const uiPrompt = typeof body.ui_prompt === 'string' ? body.ui_prompt.trim() : '';
     const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
     const currentHtml = typeof body.current_html === 'string' ? body.current_html : '';
-    const mode: 'create' | 'iterate' = body.mode === 'iterate' && currentHtml.trim() ? 'iterate' : 'create';
+    let currentSpec: Record<string, any> | null = null;
+    if (body.current_spec && typeof body.current_spec === 'object') {
+      currentSpec = body.current_spec;
+    } else if (typeof body.current_spec === 'string' && body.current_spec.trim()) {
+      try {
+        currentSpec = JSON.parse(body.current_spec);
+      } catch {
+        currentSpec = null;
+      }
+    }
+    const chatHistory: Array<{ role: string; text: string }> = Array.isArray(body.chat_history)
+      ? body.chat_history.slice(-4)
+      : [];
+    const mode: 'create' | 'iterate' =
+      body.mode === 'iterate' && (currentSpec !== null || currentHtml.trim() !== '') ? 'iterate' : 'create';
 
     const encoder = new TextEncoder();
     const sse = (obj: Record<string, any>) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
 
     const systemGuide = [
       '你是企業前端介面架構師。請只輸出一個純 JSON 物件（不要說明或 Markdown 圍欄），依需求挑選最適合的版型：',
-      '- layout: "dashboard"（三欄儀表板／滑桿試算）| "calculator"（互動試算面板）| "split"（左表單右 AI 分析工具）',
+      '- layout: "split"（左表單右 AI 分析）| "calculator"（互動試算面板）| "dashboard"（三欄儀表板）| "file_analyzer"（檔案上傳解析工具）| "checklist"（多條件檢核清單）',
       '- accent: "blue" | "red" | "emerald" | "indigo"',
-      '格式：{"layout":"dashboard|calculator|split","accent":"blue|red|emerald|indigo","subtitle":"副標題","submit_label":"按鈕文字","output_title":"結果標題","cards":[{"label":"指標名","unit":"單位"}],"fields":[{"id":"f1","label":"欄位名","type":"range|number|text|textarea|select|checkbox|radio|date","options":["A","B"],"min":0,"max":100,"default":50}]}',
-      '繁體中文，禁 Emoji。',
+      '格式：{"suggested_title":"建議工具名稱","suggested_description":"一句話簡介","suggested_system_prompt":"給 AI 的角色與輸出規則","layout":"split|calculator|dashboard|file_analyzer|checklist","accent":"blue|red|emerald|indigo","subtitle":"副標題","submit_label":"按鈕文字","output_title":"結果標題","cards":[{"label":"指標名","unit":"單位"}],"checklist_items":[{"id":"c1","label":"檢核項目","category":"分類"}],"fields":[{"id":"f1","label":"欄位名","type":"range|number|text|textarea|select|checkbox|radio|date","options":["A","B"],"min":0,"max":100,"default":50}]}',
+      '繁體中文，禁 Emoji。若為修改模式，必須保留上一版規格中未要求更動的欄位與項目，只做局部增刪或調整。',
     ].join('\n');
+
+    const historyText = chatHistory.length
+      ? '\n近期對話紀錄：\n' + chatHistory.map((m) => `${m.role === 'user' ? '使用者' : '助理'}：${m.text}`).join('\n')
+      : '';
 
     const userMsg =
       mode === 'iterate'
-        ? `工具名稱：${title}（${businessUnit}）\n修改要求：${instruction}\n請重新輸出更新後的介面規格 JSON。 /no_think`
-        : `工具名稱：${title}（${businessUnit}）\n需求描述：${uiPrompt || '標準 AI 互動工具'} /no_think`;
+        ? `工具名稱：${title}（${businessUnit}）${
+            currentSpec ? `\n目前介面規格 JSON：\n${JSON.stringify(currentSpec)}` : ''
+          }${historyText}\n本次修改要求：${instruction}\n請在保留既有欄位的基礎上局部調整，並輸出更新後的完整規格 JSON。 /no_think`
+        : `工具名稱：${title}（${businessUnit}）\n需求描述：${uiPrompt || instruction || '標準 AI 互動工具'} /no_think`;
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -2183,15 +2457,16 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             headers: getQwenHeaders(),
             body: JSON.stringify({
               model: 'qwen3.8-27b',
+              reasoning_effort: 'low',
               stream: true,
               messages: [
                 { role: 'system', content: systemGuide },
                 { role: 'user', content: userMsg },
               ],
               temperature: 0.15,
-              max_tokens: 900,
+              max_tokens: 1400,
             }),
-            signal: AbortSignal.timeout(45000),
+            signal: AbortSignal.timeout(60000),
           });
 
           if (!resp.ok || !resp.body) {
@@ -2259,18 +2534,29 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
           const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
           if (spec) {
+            const effectiveTitle =
+              title === '新建立的 AI 工具' && typeof spec.suggested_title === 'string' && spec.suggested_title.trim()
+                ? spec.suggested_title.trim()
+                : title;
+            const effectiveSystemPrompt =
+              systemPrompt ||
+              (typeof spec.suggested_system_prompt === 'string' ? spec.suggested_system_prompt.trim() : '');
             const compiled = compileMultiLayoutHtml({
               id,
-              title,
+              title: effectiveTitle,
               businessUnit,
               model: 'qwen3.8-27b',
-              systemPrompt,
+              systemPrompt: effectiveSystemPrompt,
               spec,
             });
             controller.enqueue(
               sse({
                 type: 'done',
                 html_code: compiled,
+                ui_spec: spec,
+                suggested_title: spec.suggested_title || '',
+                suggested_description: spec.suggested_description || '',
+                suggested_system_prompt: spec.suggested_system_prompt || '',
                 model: 'qwen3.8-27b',
                 layout: spec.layout || 'split',
                 elapsedSec,
@@ -2279,19 +2565,30 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             );
           } else {
             const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
-            const fallbackLayout = /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction) ? 'dashboard' : 'split';
+            const fallbackLayout = /上傳|檔案|pdf|xlsx|excel|csv/i.test(uiPrompt + instruction)
+              ? 'file_analyzer'
+              : /檢核|清單|檢查|合規/.test(uiPrompt + instruction)
+                ? 'checklist'
+                : /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction)
+                  ? 'dashboard'
+                  : currentSpec?.layout || 'split';
+            const fallbackSpec =
+              mode === 'iterate' && currentSpec
+                ? { ...currentSpec, layout: fallbackLayout }
+                : { ...fallbackBlueprint, layout: fallbackLayout };
             const compiled = compileMultiLayoutHtml({
               id,
               title,
               businessUnit,
               model: 'qwen3.8-27b',
               systemPrompt,
-              spec: { ...fallbackBlueprint, layout: fallbackLayout },
+              spec: fallbackSpec,
             });
             controller.enqueue(
               sse({
                 type: 'done',
                 html_code: compiled,
+                ui_spec: fallbackSpec,
                 model: 'smart-layout-compiler',
                 layout: fallbackLayout,
                 elapsedSec,
@@ -2302,19 +2599,30 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         } catch (err: any) {
           const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
           const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
-          const fallbackLayout = /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction) ? 'dashboard' : 'split';
+          const fallbackLayout = /上傳|檔案|pdf|xlsx|excel|csv/i.test(uiPrompt + instruction)
+            ? 'file_analyzer'
+            : /檢核|清單|檢查|合規/.test(uiPrompt + instruction)
+              ? 'checklist'
+              : /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction)
+                ? 'dashboard'
+                : currentSpec?.layout || 'split';
+          const fallbackSpec =
+            mode === 'iterate' && currentSpec
+              ? { ...currentSpec, layout: fallbackLayout }
+              : { ...fallbackBlueprint, layout: fallbackLayout };
           const compiled = compileMultiLayoutHtml({
             id,
             title,
             businessUnit,
             model: 'qwen3.8-27b',
             systemPrompt,
-            spec: { ...fallbackBlueprint, layout: fallbackLayout },
+            spec: fallbackSpec,
           });
           controller.enqueue(
             sse({
               type: 'done',
               html_code: compiled,
+              ui_spec: fallbackSpec,
               model: 'smart-layout-compiler',
               layout: fallbackLayout,
               elapsedSec,
@@ -2959,9 +3267,15 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       ensureFavoritesTable(db);
       ensureKpiPrefsTable(db);
 
-      const publishedArtifacts = db
-        .prepare("SELECT id, title, description, business_unit, model, owner_email, updated_at FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility = 'public') ORDER BY updated_at DESC")
+      const allPublishedArtifacts = db
+        .prepare("SELECT id, title, description, business_unit, model, owner_email, visibility, updated_at FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility != 'private') ORDER BY updated_at DESC")
         .all() as any[];
+      const publishedArtifacts = allPublishedArtifacts.filter((a) => {
+        if (a.visibility === 'bu') {
+          return Boolean(authUser && (authUser.role === 'group-admin' || authUser.bu === a.business_unit));
+        }
+        return true;
+      });
       const privateArtifacts = authUser
         ? (db
             .prepare("SELECT id, title, description, business_unit, model, owner_email, updated_at FROM ai_web_artifacts WHERE visibility = 'private' AND owner_email = ? ORDER BY updated_at DESC")
@@ -3035,6 +3349,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             title: a.title,
             bu,
             group,
+            visibility: a.visibility === 'bu' ? 'bu' : 'group',
             author: resolveAuthorDisplay(db, a.owner_email, bu),
             desc: a.description || '已通過審核發佈之部門專屬 AI 互動工具。',
             url: `/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,

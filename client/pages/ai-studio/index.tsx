@@ -41,9 +41,10 @@ interface ArtifactRecord {
   model: string;
   system_prompt: string;
   ui_prompt: string;
+  ui_spec_json?: string;
   html_code: string;
   status: 'draft' | 'pending_review' | 'published' | 'rejected' | 'private_ready';
-  visibility?: 'private' | 'public';
+  visibility?: 'private' | 'bu' | 'group' | 'public';
   kb_doc_ids?: string | string[];
   owner_email?: string;
   reviewer_email?: string;
@@ -107,9 +108,10 @@ function createBlankArtifact(bu: string, ownerEmail: string, role?: string): Art
     model: 'qwen3.8-27b',
     system_prompt: '',
     ui_prompt: '',
+    ui_spec_json: '',
     html_code: '',
     status: isMember ? 'private_ready' : 'draft',
-    visibility: isMember ? 'private' : 'public',
+    visibility: isMember ? 'private' : 'bu',
     kb_doc_ids: [],
     owner_email: ownerEmail,
     daily_quota: 50,
@@ -119,7 +121,7 @@ function createBlankArtifact(bu: string, ownerEmail: string, role?: string): Art
 
 function statusLabel(status: ArtifactRecord['status'], visibility?: string): string {
   if (visibility === 'private' || status === 'private_ready') return '個人私有';
-  if (status === 'published') return '已發佈';
+  if (status === 'published') return visibility === 'bu' ? '已發佈（單位）' : '已發佈（全集團）';
   if (status === 'pending_review') return '待審核';
   if (status === 'rejected') return '退回修訂';
   return '草稿';
@@ -154,7 +156,11 @@ export default function AiStudioPage(): ReactElement {
   const [chatHistory, setChatHistory] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [feedback, setFeedback] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'info' | 'success' | 'error';
+    text: string;
+    showHomeLink?: boolean;
+  } | null>(null);
 
   const loadDataForUser = async (u: YulonAuthUser) => {
     setLoadingList(true);
@@ -260,9 +266,17 @@ export default function AiStudioPage(): ReactElement {
   const streamFreeformHtml = async (params: {
     mode: 'create' | 'iterate';
     instruction?: string;
-  }): Promise<{ html: string; elapsedSec?: string } | null> => {
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  }): Promise<{
+    html: string;
+    uiSpec?: any;
+    suggestedTitle?: string;
+    suggestedDescription?: string;
+    suggestedSystemPrompt?: string;
+    elapsedSec?: string;
+  } | null> => {
     if (!activeUser) return null;
-    setStreamStatus('正在連線至內網模型自由設計版型...');
+    setStreamStatus('正在連線至內網模型建置工具介面...');
     const res = await fetch('/main/api/ai-hub/artifacts/generate-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -275,6 +289,8 @@ export default function AiStudioPage(): ReactElement {
         system_prompt: current.system_prompt,
         ui_prompt: current.ui_prompt,
         current_html: current.html_code,
+        current_spec: current.ui_spec_json || '',
+        chat_history: params.history || chatHistory.slice(-4),
         instruction: params.instruction || '',
         mode: params.mode,
       }),
@@ -297,9 +313,16 @@ export default function AiStudioPage(): ReactElement {
         try {
           const evt = JSON.parse(trimmed.slice(5).trim());
           if (evt.type === 'chunk') {
-            setStreamStatus(`正在由 ${evt.model || 'qwen3.8-27b'} 自由設計介面... 已生成 ${evt.chars} 字（${evt.elapsedSec}s）`);
+            setStreamStatus(`正在由 ${evt.model || 'qwen3.8-27b'} 設計介面... 已生成 ${evt.chars} 字（${evt.elapsedSec}s）`);
           } else if (evt.type === 'done' && evt.html_code) {
-            return { html: evt.html_code, elapsedSec: evt.elapsedSec };
+            return {
+              html: evt.html_code,
+              uiSpec: evt.ui_spec,
+              suggestedTitle: evt.suggested_title,
+              suggestedDescription: evt.suggested_description,
+              suggestedSystemPrompt: evt.suggested_system_prompt,
+              elapsedSec: evt.elapsedSec,
+            };
           } else if (evt.type === 'error') {
             throw new Error(evt.error || '生成失敗');
           }
@@ -311,26 +334,61 @@ export default function AiStudioPage(): ReactElement {
     return null;
   };
 
-  const handleIterateHtml = async (overrideInstruction?: string) => {
-    if (!activeUser || iterating) return;
+  const handleSendChatDesign = async (overrideInstruction?: string) => {
+    if (!activeUser || iterating || generating) return;
     const instr = (overrideInstruction ?? chatPrompt).trim();
     if (!instr) return;
     if (!overrideInstruction) setChatPrompt('');
+    const isCreate = !current.html_code.trim();
     const nextHistory = [...chatHistory, { role: 'user' as const, text: instr }];
     setChatHistory(nextHistory);
-    setIterating(true);
+    if (isCreate) setGenerating(true);
+    else setIterating(true);
     try {
-      const result = await streamFreeformHtml({ mode: 'iterate', instruction: instr });
+      const result = await streamFreeformHtml({
+        mode: isCreate ? 'create' : 'iterate',
+        instruction: instr,
+        history: nextHistory.slice(-4),
+      });
       if (result?.html) {
         if (current.html_code && result.html !== current.html_code) {
           setPreviousHtml(current.html_code);
         }
-        setCurrent((prev) => ({ ...prev, html_code: result.html }));
+        const nextRecord: ArtifactRecord = {
+          ...current,
+          title:
+            current.title === '新建立的 AI 工具' && result.suggestedTitle
+              ? result.suggestedTitle
+              : current.title,
+          description:
+            !current.description.trim() && result.suggestedDescription
+              ? result.suggestedDescription
+              : current.description,
+          system_prompt:
+            !current.system_prompt.trim() && result.suggestedSystemPrompt
+              ? result.suggestedSystemPrompt
+              : current.system_prompt,
+          ui_prompt: isCreate ? instr : current.ui_prompt || instr,
+          ui_spec_json: result.uiSpec ? JSON.stringify(result.uiSpec) : current.ui_spec_json,
+          html_code: result.html,
+        };
+        setCurrent(nextRecord);
         setRightTab('preview');
         setPreviewKey((k) => k + 1);
+        // Silent draft sync so right-hand iframe test immediately reads latest system_prompt and kb_doc_ids
+        try {
+          await saveToDb(nextRecord);
+        } catch {
+          // ignore silent save error during preview
+        }
         setChatHistory((prev) => [
           ...prev,
-          { role: 'assistant', text: `已依你的指令完成介面更新（耗時 ${result.elapsedSec || '-'}s）。` },
+          {
+            role: 'assistant',
+            text: isCreate
+              ? `已依需求建置工具並同步暫存草稿（耗時 ${result.elapsedSec || '-'}s），可於右側直接測試或繼續輸入調整需求。`
+              : `已保留既有欄位並完成介面微調（耗時 ${result.elapsedSec || '-'}s）。`,
+          },
         ]);
       } else {
         setChatHistory((prev) => [
@@ -341,9 +399,10 @@ export default function AiStudioPage(): ReactElement {
     } catch (err: any) {
       setChatHistory((prev) => [
         ...prev,
-        { role: 'assistant', text: '調整失敗：' + (err?.message || '網路異常') },
+        { role: 'assistant', text: '生成或調整失敗：' + (err?.message || '網路異常') },
       ]);
     } finally {
+      setGenerating(false);
       setIterating(false);
       setStreamStatus('');
     }
@@ -401,9 +460,12 @@ export default function AiStudioPage(): ReactElement {
   };
 
   const saveToDb = async (record: ArtifactRecord): Promise<ArtifactRecord | null> => {
+    const rawVis = record.visibility || 'bu';
+    const normalizedVis =
+      activeUser?.role === 'member' && (rawVis === 'group' || rawVis === 'public') ? 'bu' : rawVis;
     const payload = {
       ...record,
-      visibility: activeUser?.role === 'member' ? 'private' : record.visibility || 'public',
+      visibility: normalizedVis,
       kb_doc_ids: parseKbIds(record.kb_doc_ids),
     };
     const res = await fetch('/main/api/ai-hub/artifacts', {
@@ -441,8 +503,9 @@ export default function AiStudioPage(): ReactElement {
           type: 'success',
           text:
             saved.visibility === 'private'
-              ? `已儲存個人私有工具（已掛載 ${kbCount} 份知識庫），無須審核即可立即開啟使用。`
-              : `已儲存工具草稿（識別碼：${saved.id}，已掛載 ${kbCount} 份知識庫）。`,
+              ? `已儲存至個人私有（已掛載 ${kbCount} 份知識庫），無須審核即可從首頁「我的私有」開啟使用。`
+              : `已儲存工具草稿（已掛載 ${kbCount} 份知識庫）。`,
+          showHomeLink: saved.visibility === 'private',
         });
       }
     } catch (e: any) {
@@ -453,8 +516,9 @@ export default function AiStudioPage(): ReactElement {
   };
 
   const handleSubmitReview = async () => {
+    const scopeLabel = current.visibility === 'bu' ? `所屬單位（${current.business_unit}）` : '全集團首頁';
     const confirmed = window.confirm(
-      `確定要將「${current.title}」送審並公開發佈至全集團應用市集嗎？請先確認內容未包含機敏個資或內部金鑰。`,
+      `確定要將「${current.title}」送審並分享至${scopeLabel}嗎？請先確認內容未包含機敏個資或內部金鑰。`,
     );
     if (!confirmed) return;
     setSubmitting(true);
@@ -504,8 +568,9 @@ export default function AiStudioPage(): ReactElement {
           type: decision === 'approve' ? 'success' : 'info',
           text:
             decision === 'approve'
-              ? `審核通過並正式發佈（90 天覆核到期日：${updated.expires_at}）。`
+              ? `審核通過並已分享至首頁（90 天覆核到期日：${updated.expires_at}）。`
               : '已退回修訂，維護人調整後可重新提交審核。',
+          showHomeLink: decision === 'approve',
         });
       } else {
         setFeedback({ type: 'error', text: json.error || '審核操作失敗' });
@@ -620,7 +685,7 @@ export default function AiStudioPage(): ReactElement {
                   <>
                     <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
                       <SaveIcon className="w-4 h-4 mr-1" />
-                      {saving ? '儲存中...' : '儲存私有工具'}
+                      {saving ? '儲存中...' : '儲存至我的私有'}
                     </Button>
                     <a
                       href={`/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`}
@@ -638,19 +703,17 @@ export default function AiStudioPage(): ReactElement {
                       <>
                         <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
                           <SaveIcon className="w-4 h-4 mr-1" />
-                          {saving ? '儲存中...' : '儲存'}
+                          {saving ? '儲存中...' : '儲存草稿'}
                         </Button>
-                        {activeUser.role !== 'member' && (
-                          <Button
-                            size="sm"
-                            onClick={handleSubmitReview}
-                            disabled={submitting}
-                            className="bg-[#D5001C] hover:bg-[#B00017] text-white"
-                          >
-                            <SendIcon className="w-4 h-4 mr-1" />
-                            {submitting ? '送審中...' : '提交審核'}
-                          </Button>
-                        )}
+                        <Button
+                          size="sm"
+                          onClick={handleSubmitReview}
+                          disabled={submitting}
+                          className="bg-[#D5001C] hover:bg-[#B00017] text-white"
+                        >
+                          <SendIcon className="w-4 h-4 mr-1" />
+                          {submitting ? '送審中...' : '送審並分享至首頁'}
+                        </Button>
                       </>
                     )}
                     {current.status === 'pending_review' && canApprove && (
@@ -666,7 +729,7 @@ export default function AiStudioPage(): ReactElement {
                           className="bg-[#D5001C] hover:bg-[#B00017] text-white"
                         >
                           <CheckCircle2Icon className="w-4 h-4 mr-1" />
-                          核准發佈
+                          核准並上架首頁
                         </Button>
                       </>
                     )}
@@ -714,7 +777,7 @@ export default function AiStudioPage(): ReactElement {
 
       {feedback && (
         <div
-          className={`text-xs px-3.5 py-2.5 rounded-lg border ${
+          className={`text-xs px-3.5 py-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
             feedback.type === 'error'
               ? 'bg-rose-50 border-rose-200 text-rose-700'
               : feedback.type === 'success'
@@ -722,7 +785,12 @@ export default function AiStudioPage(): ReactElement {
                 : 'bg-slate-50 border-slate-200 text-slate-700'
           }`}
         >
-          {feedback.text}
+          <span>{feedback.text}</span>
+          {feedback.showHomeLink && (
+            <a href="/main/" className="text-xs font-semibold underline hover:opacity-80">
+              前往首頁檢視
+            </a>
+          )}
         </div>
       )}
 
@@ -732,7 +800,7 @@ export default function AiStudioPage(): ReactElement {
           <Card>
             <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
               <CardTitle className="text-sm font-bold text-slate-900">
-                步驟 1：基本資訊與公開設定
+                1. 工具基本資訊與分享範圍
               </CardTitle>
               <button
                 type="button"
@@ -743,7 +811,7 @@ export default function AiStudioPage(): ReactElement {
                 }}
                 className="text-[11px] text-slate-500 hover:text-slate-900 underline"
               >
-                {showAdvanced ? '收合進階設定' : '進階設定'}
+                {showAdvanced ? '收合進階設定' : 'AI 規則與進階設定'}
               </button>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
@@ -752,6 +820,17 @@ export default function AiStudioPage(): ReactElement {
                 <Input
                   value={current.title}
                   onChange={(e) => setCurrent({ ...current, title: e.target.value })}
+                  placeholder="輸入工具名稱（首頁卡片標題）"
+                  className="h-8 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">工具簡介（顯示於首頁卡片）</label>
+                <Input
+                  value={current.description}
+                  onChange={(e) => setCurrent({ ...current, description: e.target.value })}
+                  placeholder="一句話說明工具用途，生成時亦會自動建議"
                   className="h-8 text-xs"
                 />
               </div>
@@ -773,78 +852,46 @@ export default function AiStudioPage(): ReactElement {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">可見範圍與發佈模式</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">分享範圍</label>
                   <select
-                    value={activeUser.role === 'member' ? 'private' : (current.visibility || 'public')}
-                    disabled={activeUser.role === 'member'}
+                    value={
+                      current.visibility === 'public'
+                        ? 'group'
+                        : current.visibility || (activeUser.role === 'member' ? 'private' : 'bu')
+                    }
                     onChange={(e) => {
-                      const nextVis = e.target.value === 'private' ? 'private' : 'public';
+                      const val = e.target.value;
+                      const nextVis: 'private' | 'bu' | 'group' =
+                        val === 'private' ? 'private' : val === 'group' ? 'group' : 'bu';
                       setCurrent({
                         ...current,
                         visibility: nextVis,
-                        status: nextVis === 'private' ? 'private_ready' : (current.status === 'private_ready' ? 'draft' : current.status),
+                        status:
+                          nextVis === 'private'
+                            ? 'private_ready'
+                            : current.status === 'private_ready'
+                              ? 'draft'
+                              : current.status,
                       });
                     }}
-                    className="w-full h-8 text-xs border border-slate-200 rounded-md px-2 bg-white disabled:bg-slate-100"
+                    className="w-full h-8 text-xs border border-slate-200 rounded-md px-2 bg-white"
                   >
-                    <option value="private">個人私有（免審核，僅建立者本人可用）</option>
-                    <option value="public">公開發佈（須經審核上架至應用市集）</option>
+                    <option value="private">個人私有（僅本人可用，免審核）</option>
+                    <option value="bu">僅限所屬單位（經單位審核後分享至首頁）</option>
+                    {activeUser.role !== 'member' && (
+                      <option value="group">全集團共享（經審核後上架至全集團首頁）</option>
+                    )}
                   </select>
                 </div>
               </div>
 
               <p className="text-[11px] text-slate-500">
-                {activeUser.role === 'member'
-                  ? '目前帳號預設建立「個人私有」工具，儲存後即可立即使用。'
-                  : isPrivateTool
-                    ? '私有工具儲存後即可透過專屬連結使用，不開放予其他同仁。'
-                    : '公開工具須送交主管審核後方可上架至集團應用市集。'}
+                {isPrivateTool
+                  ? '私有工具儲存後即可在首頁「我的私有」開啟，不開放予其他同仁。'
+                  : current.visibility === 'bu'
+                    ? `送審核准後將分享至首頁，僅「${activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu}」同仁可見與開啟。`
+                    : '送審核准後將上架至全集團首頁，供各事業體同仁使用。'}
               </p>
-
-              {showAdvanced && (
-                <div className="pt-3 border-t border-slate-100 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">工具識別碼</label>
-                      <Input
-                        value={current.id}
-                        onChange={(e) => setCurrent({ ...current, id: e.target.value })}
-                        className="h-8 text-xs font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">AI 模型</label>
-                      <select
-                        value={current.model}
-                        onChange={(e) => setCurrent({ ...current, model: e.target.value })}
-                        className="w-full h-8 text-xs font-mono border border-slate-200 rounded-md px-2 bg-white"
-                      >
-                        {models.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">每日呼叫上限</label>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={500}
-                        value={current.daily_quota ?? 50}
-                        onChange={(e) => setCurrent({ ...current, daily_quota: Number(e.target.value || 50) })}
-                        className="h-8 text-xs font-mono"
-                      />
-                    </div>
-                  </div>
-                  <div className="text-[11px] text-slate-500 flex flex-wrap justify-between gap-2">
-                    <span>維護人：{current.owner_email || activeUser.email}</span>
-                    <span>今日用量：{current.daily_calls ?? 0} / {current.daily_quota ?? 50}</span>
-                    <span>90 天覆核日：{isPrivateTool ? '私有免覆核' : (current.expires_at || '尚未發佈')}</span>
-                  </div>
-                </div>
-              )}
 
               {current.review_note && (
                 <div className="text-[11px] text-slate-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-1.5">
@@ -855,102 +902,9 @@ export default function AiStudioPage(): ReactElement {
           </Card>
 
           <Card>
-            <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
-              <CardTitle className="text-sm font-bold text-slate-900">
-                步驟 2：系統提示詞與掛載知識庫
-              </CardTitle>
-              <div className="inline-flex items-center gap-1.5">
-                <BookOpenIcon className="w-3.5 h-3.5 text-slate-500" />
-                <select
-                  defaultValue=""
-                  disabled={promptAssets.length === 0}
-                  onChange={(e) => {
-                    handleImportPromptAsset(e.target.value);
-                    e.target.value = '';
-                  }}
-                  className="h-7 text-[11px] border border-slate-200 rounded px-2 bg-slate-50 text-slate-700 disabled:opacity-60"
-                >
-                  <option value="">
-                    {promptAssets.length === 0 ? '目前尚無集團標準提示詞' : '從集團標準提示詞庫匯入...'}
-                  </option>
-                  {promptAssets.map((p) => (
-                    <option key={p.id} value={String(p.id)}>
-                      {p.title || p.name || p.id}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </CardHeader>
-            <CardContent className="p-4 space-y-3">
-              <textarea
-                rows={5}
-                spellCheck={false}
-                value={current.system_prompt}
-                onChange={(e) => setCurrent({ ...current, system_prompt: e.target.value })}
-                placeholder="輸入部門作業規範、回答原則或語氣要求..."
-                className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
-              />
-              <p className="text-[11px] text-slate-500">
-                資安規範：請勿在指令中貼入身分證字號、客戶卡號、帳號密碼或任何 API 金鑰。
-              </p>
-
-              <div className="pt-2 border-t border-slate-100 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-700">
-                    參考知識庫文件（已選 {selectedKbIds.length} 份）
-                  </span>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => void loadDataForUser(activeUser)}
-                      className="text-[11px] text-slate-500 hover:text-slate-900 inline-flex items-center gap-1"
-                    >
-                      <RefreshCwIcon className="w-3 h-3" />
-                      同步最新文件
-                    </button>
-                    <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
-                      前往集團知識庫中心
-                    </a>
-                  </div>
-                </div>
-                {kbDocs.length === 0 ? (
-                  <div className="text-[11px] text-slate-500">目前權限範圍內尚無可掛載的知識文件。</div>
-                ) : (
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                    {kbDocs.map((doc) => {
-                      const checked = selectedKbIds.includes(doc.id);
-                      return (
-                        <label
-                          key={doc.id}
-                          className={`flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-md border cursor-pointer ${
-                            checked ? 'bg-slate-900 text-white border-slate-900' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => handleToggleKbDoc(doc.id)}
-                              className="accent-[#D5001C]"
-                            />
-                            <span className="truncate font-medium">{doc.title}</span>
-                          </div>
-                          <span className={`text-[10px] shrink-0 ${checked ? 'text-slate-300' : 'text-slate-500'}`}>
-                            {doc.business_unit} · {doc.chunk_count} 段
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card>
             <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between gap-2">
               <CardTitle className="text-sm font-bold text-slate-900">
-                步驟 3：自然語言畫面需求與對話微調
+                2. 自然語言建置對話
               </CardTitle>
               <div>
                 <input
@@ -971,86 +925,202 @@ export default function AiStudioPage(): ReactElement {
               </div>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
-              <textarea
-                rows={4}
-                spellCheck={false}
-                value={current.ui_prompt}
-                onChange={(e) => setCurrent({ ...current, ui_prompt: e.target.value })}
-                placeholder="描述介面排版與欄位需求，或點擊右上角直接上傳現成 HTML 檔案..."
-                className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
-              />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-700">
+                    掛載參考知識庫（已選 {selectedKbIds.length} 份）
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void loadDataForUser(activeUser)}
+                      className="text-[11px] text-slate-500 hover:text-slate-900 inline-flex items-center gap-1"
+                    >
+                      <RefreshCwIcon className="w-3 h-3" />
+                      同步文件
+                    </button>
+                    <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
+                      集團知識庫中心
+                    </a>
+                  </div>
+                </div>
+                {kbDocs.length === 0 ? (
+                  <div className="text-[11px] text-slate-500">目前權限範圍內尚無可掛載的知識文件。</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {kbDocs.map((doc) => {
+                      const checked = selectedKbIds.includes(doc.id);
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          onClick={() => handleToggleKbDoc(doc.id)}
+                          className={`text-[11px] px-2.5 py-1 rounded-full border transition-colors ${
+                            checked
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {doc.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
-              <Button
-                type="button"
-                onClick={handleGenerate}
-                disabled={generating}
-                className="w-full bg-slate-900 hover:bg-slate-800 text-white text-xs"
-              >
-                <Wand2Icon className="w-4 h-4 mr-1.5" />
-                {generating ? '正在生成工具介面...' : '以自然語言生成 / 更新介面'}
-              </Button>
-
-              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="border-t border-slate-100 pt-3 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
                     <MessageSquareTextIcon className="w-3.5 h-3.5 text-slate-500" />
-                    對話式介面微調
+                    {current.html_code ? '繼續對話微調工具' : '描述想開發的工具'}
                   </span>
-                  <span className="text-[11px] text-slate-400">連續下達修改指令即時更新</span>
+                  <span className="text-[11px] text-slate-400">
+                    {current.html_code ? '保留既有欄位增量修改' : '自動判斷版型並生成'}
+                  </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    '改為藍色專業配色',
-                    '新增結果下載 .txt 按鈕',
-                    '輸入區加上即時字數統計',
-                  ].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      disabled={iterating}
-                      onClick={() => void handleIterateHtml(preset)}
-                      className="text-[11px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-50"
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-                {chatHistory.length > 0 && (
-                  <div className="max-h-36 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 text-[11px]">
+
+                {chatHistory.length === 0 ? (
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-3 text-[11px] text-slate-600 leading-relaxed">
+                    直接用自然語言描述工具用途、輸入欄位或互動方式（例如分析上傳的 Excel／PDF 報表、多條件檢核清單、試算表或部門問答助手），送出後右側將即時建置可操作介面。
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 text-[11px]">
                     {chatHistory.map((m, idx) => (
                       <div
                         key={idx}
                         className={m.role === 'user' ? 'text-slate-900 font-medium' : 'text-slate-600'}
                       >
-                        {m.role === 'user' ? '指令：' : '助理：'}
+                        {m.role === 'user' ? '需求：' : '系統：'}
                         {m.text}
                       </div>
                     ))}
                   </div>
                 )}
-                <div className="flex gap-2">
-                  <Input
-                    value={chatPrompt}
-                    onChange={(e) => setChatPrompt(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void handleIterateHtml();
-                    }}
-                    placeholder="輸入修改要求，例如：把送出按鈕改藍色並加上匯出按鈕..."
-                    className="h-8 text-xs flex-1"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={iterating || !chatPrompt.trim()}
-                    onClick={() => void handleIterateHtml()}
-                    className="h-8 text-xs bg-[#D5001C] hover:bg-[#B00017] text-white shrink-0"
-                  >
-                    {iterating ? '調整中...' : '套用修改'}
-                  </Button>
-                </div>
+
+                <textarea
+                  rows={3}
+                  spellCheck={false}
+                  value={chatPrompt}
+                  onChange={(e) => setChatPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendChatDesign();
+                    }
+                  }}
+                  placeholder={
+                    current.html_code
+                      ? '輸入修改指令（例：改成藍色配色、新增「備註」欄位、改為檔案上傳解析版型）...'
+                      : '描述想做的工具功能與畫面需求（Enter 送出，Shift+Enter 換行）...'
+                  }
+                  className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
+                />
+                <Button
+                  type="button"
+                  disabled={generating || iterating || !chatPrompt.trim()}
+                  onClick={() => void handleSendChatDesign()}
+                  className="w-full bg-slate-900 hover:bg-slate-800 text-white text-xs"
+                >
+                  <Wand2Icon className="w-4 h-4 mr-1.5" />
+                  {generating || iterating
+                    ? '正在建置與同步草稿...'
+                    : current.html_code
+                      ? '套用對話微調'
+                      : '開始建置工具介面'}
+                </Button>
               </div>
             </CardContent>
           </Card>
+
+          {showAdvanced && (
+            <Card>
+              <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
+                <CardTitle className="text-sm font-bold text-slate-900">
+                  AI 規則與進階設定
+                </CardTitle>
+                <div className="inline-flex items-center gap-1.5">
+                  <BookOpenIcon className="w-3.5 h-3.5 text-slate-500" />
+                  <select
+                    defaultValue=""
+                    disabled={promptAssets.length === 0}
+                    onChange={(e) => {
+                      handleImportPromptAsset(e.target.value);
+                      e.target.value = '';
+                    }}
+                    className="h-7 text-[11px] border border-slate-200 rounded px-2 bg-slate-50 text-slate-700 disabled:opacity-60"
+                  >
+                    <option value="">
+                      {promptAssets.length === 0 ? '目前尚無集團標準提示詞' : '從集團標準提示詞庫匯入...'}
+                    </option>
+                    {promptAssets.map((p) => (
+                      <option key={p.id} value={String(p.id)}>
+                        {p.title || p.name || p.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </CardHeader>
+              <CardContent className="p-4 space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">系統提示詞（System Prompt）</label>
+                  <textarea
+                    rows={4}
+                    spellCheck={false}
+                    value={current.system_prompt}
+                    onChange={(e) => setCurrent({ ...current, system_prompt: e.target.value })}
+                    placeholder="輸入部門作業規範、回答原則或語氣要求..."
+                    className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    資安規範：請勿在指令中貼入身分證字號、客戶卡號、帳號密碼或任何 API 金鑰。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">工具識別碼</label>
+                    <Input
+                      value={current.id}
+                      onChange={(e) => setCurrent({ ...current, id: e.target.value })}
+                      className="h-8 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">AI 模型</label>
+                    <select
+                      value={current.model}
+                      onChange={(e) => setCurrent({ ...current, model: e.target.value })}
+                      className="w-full h-8 text-xs font-mono border border-slate-200 rounded-md px-2 bg-white"
+                    >
+                      {models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">每日呼叫上限</label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={current.daily_quota ?? 50}
+                      onChange={(e) => setCurrent({ ...current, daily_quota: Number(e.target.value || 50) })}
+                      className="h-8 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-500 flex flex-wrap justify-between gap-2">
+                  <span>維護人：{current.owner_email || activeUser.email}</span>
+                  <span>今日用量：{current.daily_calls ?? 0} / {current.daily_quota ?? 50}</span>
+                  <span>90 天覆核日：{isPrivateTool ? '私有免覆核' : (current.expires_at || '尚未發佈')}</span>
+                </div>
+              </CardContent>
+            </Card>
+          )}
         </div>
 
         {/* Right Pane: Sandboxed Canvas Preview */}
