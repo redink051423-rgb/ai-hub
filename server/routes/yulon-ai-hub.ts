@@ -18,6 +18,10 @@ import {
   findReviewerUserIds,
   runArtifactExpirySweep,
 } from '../services/yulon-notifications.js';
+import {
+  knowledgeAccessToken,
+  knowledgeToken,
+} from '@nocobase/app-plugin-knowledge/server/tokens';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -712,46 +716,94 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       }
     }
 
-    // Auto-inject bound RAG knowledge base chunks if artifact has kb_doc_ids configured
+    // Auto-inject bound RAG knowledge base chunks (both official @nocobase/app-plugin-knowledge & legacy ai_kb_chunks)
     if (boundKbDocIds.length > 0) {
-      const db = getDb();
-      try {
-        ensureKbTables(db);
-        let kbChunks: any[] = [];
-        if (boundKbDocIds.includes('*')) {
-          kbChunks = artifactBu
-            ? db.prepare('SELECT * FROM ai_kb_chunks WHERE business_unit = ?').all(artifactBu)
-            : db.prepare('SELECT * FROM ai_kb_chunks').all();
-        } else {
-          const placeholders = boundKbDocIds.map(() => '?').join(',');
-          kbChunks = db
-            .prepare(`SELECT * FROM ai_kb_chunks WHERE doc_id IN (${placeholders})`)
-            .all(...boundKbDocIds);
+      const officialIds = boundKbDocIds.filter((x) => x.startsWith('official:')).map((x) => x.slice('official:'.length));
+      const legacyIds = boundKbDocIds.filter((x) => !x.startsWith('official:'));
+      const injectedBlocks: string[] = [];
+
+      if (officialIds.length > 0) {
+        try {
+          const authUser = await resolveAuthUser(c);
+          const knowledge = app.container.resolve(knowledgeToken);
+          let readerUserId = authUser?.id;
+          if (!readerUserId) {
+            const dbUser = getDb();
+            try {
+              const adminRow = dbUser.prepare("SELECT id FROM user WHERE deleted_at IS NULL AND disabled_at IS NULL ORDER BY created_at ASC LIMIT 1").get() as { id?: string } | undefined;
+              readerUserId = adminRow?.id;
+            } finally {
+              dbUser.close();
+            }
+          }
+          if (readerUserId) {
+            for (const docId of officialIds.slice(0, 4)) {
+              try {
+                const doc = await knowledge.docs.get({ userId: readerUserId }, docId);
+                if (doc?.content) {
+                  ragSources.push({
+                    doc_id: `official:${doc.id}`,
+                    doc_title: doc.title,
+                    business_unit: '集團知識庫中心',
+                    chunk_index: 1,
+                    score: 1,
+                  });
+                  injectedBlocks.push(`[集團知識庫：${doc.title}]\n${doc.content.slice(0, 6000)}`);
+                }
+              } catch {
+                // skip inaccessible or deleted doc
+              }
+            }
+          }
+        } catch {
+          // ignore if knowledge service unavailable
         }
-        const scored = kbChunks
-          .map((ch) => ({ ...ch, score: scoreChunk(String(prompt), ch.chunk_text) }))
-          .filter((ch) => ch.score > 0.03)
-          .sort((a, b) => b.score - a.score)
-          .slice(0, 3);
-        // If user query is very short and scores low, still provide top 2 chunks of explicitly bound docs so policy rules apply
-        const selected = scored.length > 0 ? scored : kbChunks.slice(0, 2).map((ch) => ({ ...ch, score: 0.5 }));
-        if (selected.length > 0) {
-          ragSources = selected.map((s) => ({
-            doc_id: s.doc_id,
-            doc_title: s.doc_title,
-            business_unit: s.business_unit,
-            chunk_index: s.chunk_index,
-            score: s.score,
-          }));
-          const ctxBlock = selected
-            .map((s) => `[知識庫依據：${s.doc_title} 第 ${s.chunk_index} 段]\n${s.chunk_text}`)
-            .join('\n\n');
-          systemPrompt =
-            (systemPrompt ? `${systemPrompt}\n\n` : '') +
-            `以下為本工具掛載之企業知識庫正式條文，回覆時請嚴格遵守其中金額門檻、流程紅線與聯絡方式，不可與條文矛盾：\n${ctxBlock}`;
+      }
+
+      if (legacyIds.length > 0) {
+        const db = getDb();
+        try {
+          ensureKbTables(db);
+          let kbChunks: any[] = [];
+          if (legacyIds.includes('*')) {
+            kbChunks = artifactBu
+              ? db.prepare('SELECT * FROM ai_kb_chunks WHERE business_unit = ?').all(artifactBu)
+              : db.prepare('SELECT * FROM ai_kb_chunks').all();
+          } else {
+            const placeholders = legacyIds.map(() => '?').join(',');
+            kbChunks = db
+              .prepare(`SELECT * FROM ai_kb_chunks WHERE doc_id IN (${placeholders})`)
+              .all(...legacyIds);
+          }
+          const scored = kbChunks
+            .map((ch) => ({ ...ch, score: scoreChunk(String(prompt), ch.chunk_text) }))
+            .filter((ch) => ch.score > 0.03)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 3);
+          const selected = scored.length > 0 ? scored : kbChunks.slice(0, 2).map((ch) => ({ ...ch, score: 0.5 }));
+          if (selected.length > 0) {
+            ragSources.push(
+              ...selected.map((s) => ({
+                doc_id: s.doc_id,
+                doc_title: s.doc_title,
+                business_unit: s.business_unit,
+                chunk_index: s.chunk_index,
+                score: s.score,
+              })),
+            );
+            injectedBlocks.push(
+              ...selected.map((s) => `[知識庫依據：${s.doc_title} 第 ${s.chunk_index} 段]\n${s.chunk_text}`),
+            );
+          }
+        } finally {
+          db.close();
         }
-      } finally {
-        db.close();
+      }
+
+      if (injectedBlocks.length > 0) {
+        systemPrompt =
+          (systemPrompt ? `${systemPrompt}\n\n` : '') +
+          `以下為本工具掛載之企業知識庫正式條文，回覆時請嚴格遵守其中金額門檻、流程紅線與聯絡方式，不可與條文矛盾：\n${injectedBlocks.join('\n\n')}`;
       }
     }
 
@@ -1992,6 +2044,157 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       html_code: baseHtml,
       generatedBy: 'unchanged',
       reply: '內網模型目前忙碌或未回傳完整頁面，已保留您原本的畫面。建議簡化修改描述再試一次，或展開右上角「進階設定」微調程式碼。',
+    });
+  });
+
+  // Free-form SSE streaming generator & iterator (no fixed template lock-in)
+  router.post('/ai-hub/artifacts/generate-stream', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `artifact-${Date.now()}`;
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'AI 互動工具';
+    const businessUnit =
+      typeof body.business_unit === 'string' && body.business_unit.trim() ? body.business_unit.trim() : '裕隆集團總部';
+    const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : '';
+    const uiPrompt = typeof body.ui_prompt === 'string' ? body.ui_prompt.trim() : '';
+    const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
+    const currentHtml = typeof body.current_html === 'string' ? body.current_html : '';
+    const mode: 'create' | 'iterate' = body.mode === 'iterate' && currentHtml.trim() ? 'iterate' : 'create';
+
+    const encoder = new TextEncoder();
+    const sse = (obj: Record<string, any>) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
+
+    const systemGuide = [
+      '你是資深企業前端工程師，請為裕隆集團總管理處打造一個可實際使用的單檔網頁應用。',
+      '規則：',
+      '1. 只輸出完整單檔 HTML（從 <!DOCTYPE html> 到 </html>），不要任何解釋文字或 Markdown 圍欄。',
+      '2. 引入 <script src="https://cdn.tailwindcss.com"></script>，版型完全依使用者描述自由設計（例如三欄儀表板、步驟精靈、互動試算表、雙欄對照、表格分析、或表單＋AI 檢視等），嚴禁千篇一律套用單一版型。',
+      '3. 全介面使用臺灣繁體中文，風格乾淨專業，禁止使用任何 Emoji。',
+      '4. 若工具需要 AI 推論分析，請用 fetch((window.location.origin !== "null" ? window.location.origin : "http://localhost:13000") + "/main/api/ai-hub/chat", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ artifactId: ' +
+        JSON.stringify(id) +
+        ', model: "qwen3.8-27b", systemPrompt: ' +
+        JSON.stringify(systemPrompt) +
+        ', prompt: userText + "\\n/no_think" }) }) 取得 json.reply 並漂亮排版呈現（支援一鍵複製）。',
+      '5. 若工具為純前端計算／檢核／轉換，請寫出完整可互動的 JavaScript 邏輯。',
+    ].join('\n');
+
+    const userMsg =
+      mode === 'iterate'
+        ? `工具名稱：${title}（${businessUnit}）\n現有 HTML（請在此基礎上依指令自由調整版型與功能）：\n${currentHtml.slice(0, 14000)}\n\n修改要求：${instruction} /no_think`
+        : `工具名稱：${title}\n所屬單位：${businessUnit}\n系統規則參考：${systemPrompt || '無'}\n使用者期望的畫面與功能需求：\n${uiPrompt || '請設計一個直覺實用的互動工具頁面'} /no_think`;
+
+    const stream = new ReadableStream({
+      async start(controller) {
+        const t0 = Date.now();
+        controller.enqueue(sse({ type: 'start', model: 'qwen3.8-27b', mode }));
+        try {
+          const resp = await fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+            method: 'POST',
+            headers: getQwenHeaders(),
+            body: JSON.stringify({
+              model: 'qwen3.8-27b',
+              stream: true,
+              messages: [
+                { role: 'system', content: systemGuide },
+                { role: 'user', content: userMsg },
+              ],
+              temperature: 0.25,
+              max_tokens: 4500,
+            }),
+            signal: AbortSignal.timeout(95000),
+          });
+
+          if (!resp.ok || !resp.body) {
+            controller.enqueue(sse({ type: 'error', error: `內網模型回傳 HTTP ${resp.status}` }));
+            controller.close();
+            return;
+          }
+
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          let fullRaw = '';
+          let lastEmit = 0;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith('data:')) continue;
+              const payload = trimmed.slice(5).trim();
+              if (payload === '[DONE]') continue;
+              try {
+                const parsed = JSON.parse(payload);
+                const delta = parsed?.choices?.[0]?.delta?.content;
+                if (typeof delta === 'string' && delta.length > 0) {
+                  fullRaw += delta;
+                  const now = Date.now();
+                  if (now - lastEmit >= 250) {
+                    lastEmit = now;
+                    controller.enqueue(
+                      sse({
+                        type: 'chunk',
+                        chars: fullRaw.length,
+                        elapsedSec: ((now - t0) / 1000).toFixed(1),
+                      }),
+                    );
+                  }
+                }
+              } catch {
+                // ignore partial SSE JSON
+              }
+            }
+          }
+
+          let cleaned = fullRaw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+          cleaned = cleaned.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+          const docIdx = cleaned.search(/<!doctype\s+html|<html/i);
+          const endIdx = cleaned.toLowerCase().lastIndexOf('</html>');
+          if (docIdx >= 0 && endIdx > docIdx) {
+            cleaned = cleaned.slice(docIdx, endIdx + 7);
+          }
+
+          const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+          if (cleaned.includes('<html') || cleaned.includes('<!DOCTYPE')) {
+            controller.enqueue(
+              sse({
+                type: 'done',
+                html_code: cleaned,
+                model: 'qwen3.8-27b',
+                elapsedSec,
+                chars: cleaned.length,
+              }),
+            );
+          } else {
+            controller.enqueue(
+              sse({
+                type: 'error',
+                error: '模型未輸出完整 HTML 結構，請調整描述後重試。',
+              }),
+            );
+          }
+        } catch (err: any) {
+          controller.enqueue(
+            sse({
+              type: 'error',
+              error: err?.name === 'TimeoutError' ? '生成超過 95 秒逾時，請精簡描述再試' : (err?.message || '串流連線異常'),
+            }),
+          );
+        } finally {
+          controller.close();
+        }
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      },
     });
   });
 
@@ -3735,16 +3938,60 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
   router.get('/kb/documents', async (c) => {
     const { user, unauthResp } = await requireAuth(c);
     if (!user) return unauthResp!;
+
+    const officialDocs: Array<{
+      id: string;
+      title: string;
+      business_unit: string;
+      category: string;
+      chunk_count: number;
+      source: 'official';
+    }> = [];
+
+    try {
+      const accessResolver = app.container.resolve(knowledgeAccessToken);
+      const knowledge = app.container.resolve(knowledgeToken);
+      const reader = { userId: user.id };
+      const dir = await accessResolver.forReader(reader).directory();
+      if (dir.length > 0) {
+        const readable = await knowledge.readable(
+          reader,
+          dir.map((d) => ({ scope: d.scope, scopeId: d.scopeId })),
+        );
+        const outlines = await knowledge.outline(knowledge.connection(), readable);
+        for (const sp of outlines) {
+          const dirItem = dir.find((d) => d.scope === sp.space.scope && d.scopeId === sp.space.scopeId);
+          const spaceTitle = dirItem?.title || '集團知識庫中心';
+          for (const doc of sp.docs) {
+            officialDocs.push({
+              id: `official:${doc.id}`,
+              title: doc.title,
+              business_unit: spaceTitle,
+              category: '集團知識庫',
+              chunk_count: 1,
+              source: 'official',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore if official knowledge service not ready
+    }
+
     const db = getDb();
     try {
       ensureKbTables(db);
-      const rows =
+      const rows = (
         user.role === 'group-admin'
           ? db.prepare('SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents ORDER BY created_at DESC').all()
           : db
               .prepare("SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents WHERE business_unit = ? OR business_unit = '裕隆集團總部' ORDER BY created_at DESC")
-              .all(user.bu);
-      return c.json({ data: rows, scope: { role: user.role, bu: user.bu, canManage: user.role !== 'member' } });
+              .all(user.bu)
+      ) as any[];
+      return c.json({
+        data: [...officialDocs, ...rows],
+        scope: { role: user.role, bu: user.bu, canManage: user.role !== 'member' },
+      });
     } finally {
       db.close();
     }

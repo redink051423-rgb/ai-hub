@@ -176,6 +176,7 @@ export default function AiStudioPage(): ReactElement {
   const [reviewing, setReviewing] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [previousHtml, setPreviousHtml] = useState<string>('');
+  const [streamStatus, setStreamStatus] = useState<string>('');
   const [chatPrompt, setChatPrompt] = useState<string>('');
   const [chatHistory, setChatHistory] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -217,11 +218,7 @@ export default function AiStudioPage(): ReactElement {
         const artJson = await artRes.json();
         const list: ArtifactRecord[] = Array.isArray(artJson.data) ? artJson.data : [];
         setArtifacts(list);
-        if (list.length > 0) {
-          setCurrent(list[0]);
-        } else {
-          setCurrent(createBlankArtifact(u.bu, u.email, u.role));
-        }
+        setCurrent(createBlankArtifact(u.bu, u.email, u.role));
         setPreviewKey((k) => k + 1);
       }
     } catch (e: any) {
@@ -287,6 +284,60 @@ export default function AiStudioPage(): ReactElement {
     setFeedback({ type: 'success', text: `已載入本機 HTML 檔案「${file.name}」，可於右側直接預覽或繼續微調。` });
   };
 
+  const streamFreeformHtml = async (params: {
+    mode: 'create' | 'iterate';
+    instruction?: string;
+  }): Promise<{ html: string; elapsedSec?: string } | null> => {
+    if (!activeUser) return null;
+    setStreamStatus('正在連線至內網模型自由設計版型...');
+    const res = await fetch('/main/api/ai-hub/artifacts/generate-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        id: current.id,
+        title: current.title,
+        business_unit: activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu,
+        model: current.model,
+        system_prompt: current.system_prompt,
+        ui_prompt: current.ui_prompt,
+        current_html: current.html_code,
+        instruction: params.instruction || '',
+        mode: params.mode,
+      }),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        try {
+          const evt = JSON.parse(trimmed.slice(5).trim());
+          if (evt.type === 'chunk') {
+            setStreamStatus(`正在由 ${evt.model || 'qwen3.8-27b'} 自由設計介面... 已生成 ${evt.chars} 字（${evt.elapsedSec}s）`);
+          } else if (evt.type === 'done' && evt.html_code) {
+            return { html: evt.html_code, elapsedSec: evt.elapsedSec };
+          } else if (evt.type === 'error') {
+            throw new Error(evt.error || '生成失敗');
+          }
+        } catch (parseErr: any) {
+          if (parseErr?.message && !parseErr.message.includes('JSON')) throw parseErr;
+        }
+      }
+    }
+    return null;
+  };
+
   const handleIterateHtml = async (overrideInstruction?: string) => {
     if (!activeUser || iterating) return;
     const instr = (overrideInstruction ?? chatPrompt).trim();
@@ -296,46 +347,32 @@ export default function AiStudioPage(): ReactElement {
     setChatHistory(nextHistory);
     setIterating(true);
     try {
-      const res = await fetch('/main/api/ai-hub/artifacts/iterate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          id: current.id,
-          title: current.title,
-          business_unit: activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu,
-          model: current.model,
-          system_prompt: current.system_prompt,
-          current_html: current.html_code,
-          instruction: instr,
-          history: nextHistory.slice(-6),
-        }),
-      });
-      const json = await res.json();
-      if (json.success && json.html_code) {
-        if (current.html_code && json.html_code !== current.html_code) {
+      const result = await streamFreeformHtml({ mode: 'iterate', instruction: instr });
+      if (result?.html) {
+        if (current.html_code && result.html !== current.html_code) {
           setPreviousHtml(current.html_code);
         }
-        setCurrent((prev) => ({ ...prev, html_code: json.html_code }));
+        setCurrent((prev) => ({ ...prev, html_code: result.html }));
         setRightTab('preview');
         setPreviewKey((k) => k + 1);
         setChatHistory((prev) => [
           ...prev,
-          { role: 'assistant', text: json.reply || '已完成介面調整。' },
+          { role: 'assistant', text: `已依你的指令完成介面更新（耗時 ${result.elapsedSec || '-'}s）。` },
         ]);
       } else {
         setChatHistory((prev) => [
           ...prev,
-          { role: 'assistant', text: json.error || '無法套用此次修改，請再試一次。' },
+          { role: 'assistant', text: '未能取得完整更新，已保留原本畫面。' },
         ]);
       }
     } catch (err: any) {
       setChatHistory((prev) => [
         ...prev,
-        { role: 'assistant', text: '連線失敗：' + (err?.message || '網路異常') },
+        { role: 'assistant', text: '調整失敗：' + (err?.message || '網路異常') },
       ]);
     } finally {
       setIterating(false);
+      setStreamStatus('');
     }
   };
 
@@ -367,38 +404,26 @@ export default function AiStudioPage(): ReactElement {
   const handleGenerate = async () => {
     if (!activeUser) return;
     setGenerating(true);
-    setFeedback({ type: 'info', text: '正在呼叫模型生成工具介面，請稍候...' });
+    setFeedback({ type: 'info', text: '正在由 AI 依需求自由設計介面，右側將即時更新...' });
     try {
-      const res = await fetch('/main/api/ai-hub/artifacts/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          id: current.id,
-          title: current.title,
-          business_unit: activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu,
-          model: current.model,
-          system_prompt: current.system_prompt,
-          ui_prompt: current.ui_prompt,
-          current_html: current.html_code,
-        }),
-      });
-      const json = await res.json();
-      if (json.success && json.html_code) {
-        setCurrent((prev) => ({ ...prev, html_code: json.html_code }));
+      const result = await streamFreeformHtml({ mode: 'create' });
+      if (result?.html) {
+        if (current.html_code) setPreviousHtml(current.html_code);
+        setCurrent((prev) => ({ ...prev, html_code: result.html }));
         setRightTab('preview');
         setPreviewKey((k) => k + 1);
         setFeedback({
-          type: json.generatedBy === 'local-template-fallback' ? 'info' : 'success',
-          text: json.notice || '已完成介面生成，請於右側直接預覽並互動測試。',
+          type: 'success',
+          text: `已完成介面生成（耗時 ${result.elapsedSec || '-'}s），請於右側直接預覽並互動測試。`,
         });
       } else {
-        setFeedback({ type: 'error', text: json.error || '介面生成失敗' });
+        setFeedback({ type: 'error', text: '介面生成未回傳完整 HTML，請稍後重試。' });
       }
     } catch (e: any) {
       setFeedback({ type: 'error', text: '生成請求發生錯誤：' + (e.message || '網路異常') });
     } finally {
       setGenerating(false);
+      setStreamStatus('');
     }
   };
 
@@ -566,6 +591,54 @@ export default function AiStudioPage(): ReactElement {
           <div className="flex flex-wrap items-center gap-2">
             {activeUser && (
               <>
+                <select
+                  value={artifacts.some((a) => a.id === current.id) ? current.id : '__new__'}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '__new__') {
+                      handleNewArtifact();
+                    } else {
+                      const found = artifacts.find((a) => a.id === val);
+                      if (found) handleSelectArtifact(found);
+                    }
+                  }}
+                  disabled={loadingList}
+                  className="h-8 text-xs border border-slate-200 rounded-md px-2.5 bg-white text-slate-700 max-w-[240px]"
+                >
+                  <option value="__new__">＋ 建立新工具（目前草稿）</option>
+                  {artifacts.filter((a) => a.owner_email === activeUser.email).length > 0 && (
+                    <optgroup label="我建立的工具">
+                      {artifacts
+                        .filter((a) => a.owner_email === activeUser.email)
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.title}（{statusLabel(a.status, a.visibility)}）
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                  {canApprove && artifacts.filter((a) => a.status === 'pending_review' && a.owner_email !== activeUser.email).length > 0 && (
+                    <optgroup label="待我審核">
+                      {artifacts
+                        .filter((a) => a.status === 'pending_review' && a.owner_email !== activeUser.email)
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            [待審] {a.title}（{a.business_unit}）
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                </select>
+                {artifacts.some((a) => a.id === current.id) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleDelete(current.id)}
+                    title="刪除此工具"
+                  >
+                    <Trash2Icon className="w-3.5 h-3.5 text-slate-500" />
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={handleNewArtifact}>
                   <PlusIcon className="w-4 h-4 mr-1" />
                   新增
@@ -679,76 +752,6 @@ export default function AiStudioPage(): ReactElement {
           {feedback.text}
         </div>
       )}
-
-      {/* Saved AI Tools Selector Bar */}
-      <Card>
-        <CardContent className="p-3">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-slate-700">
-              {activeUser.role === 'group-admin' ? '全集團' : activeUser.bu} 可見的 AI 工具（共 {artifacts.length} 個）
-            </span>
-            <button
-              type="button"
-              onClick={() => void loadDataForUser(activeUser)}
-              className="text-xs text-slate-500 hover:text-slate-800 inline-flex items-center gap-1"
-            >
-              <RefreshCwIcon className="w-3.5 h-3.5" />
-              重新整理
-            </button>
-          </div>
-          {loadingList ? (
-            <div className="text-xs text-slate-500 py-2">載入工具清單中...</div>
-          ) : artifacts.length === 0 ? (
-            <div className="text-xs text-slate-500 py-2">
-              目前「{activeUser.bu}」尚無已儲存的工具，請點擊「新增」開始建立。
-            </div>
-          ) : (
-            <div className="flex flex-wrap gap-2">
-              {artifacts.map((item) => {
-                const active = item.id === current.id;
-                const dotClass =
-                  item.status === 'published'
-                    ? 'bg-emerald-500'
-                    : item.status === 'pending_review'
-                      ? 'bg-sky-500'
-                      : item.status === 'rejected'
-                        ? 'bg-rose-500'
-                        : 'bg-amber-400';
-                return (
-                  <div
-                    key={item.id}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                      active
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                    onClick={() => handleSelectArtifact(item)}
-                  >
-                    <span className={`w-2 h-2 rounded-full ${dotClass}`} />
-                    <span className="font-medium">{item.title}</span>
-                    <span className={`text-[11px] ${active ? 'text-slate-300' : 'text-slate-400'}`}>
-                      {item.business_unit} · {statusLabel(item.status, item.visibility)}
-                    </span>
-                    <button
-                      type="button"
-                      title="刪除"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDelete(item.id);
-                      }}
-                      className={`ml-1 p-0.5 rounded hover:bg-rose-500 hover:text-white ${
-                        active ? 'text-slate-300' : 'text-slate-400'
-                      }`}
-                    >
-                      <Trash2Icon className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
 
       {/* Main Split-Pane Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -920,9 +923,19 @@ export default function AiStudioPage(): ReactElement {
                   <span className="text-xs font-semibold text-slate-700">
                     參考知識庫文件（已選 {selectedKbIds.length} 份）
                   </span>
-                  <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
-                    管理知識庫
-                  </a>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void loadDataForUser(activeUser)}
+                      className="text-[11px] text-slate-500 hover:text-slate-900 inline-flex items-center gap-1"
+                    >
+                      <RefreshCwIcon className="w-3 h-3" />
+                      同步最新文件
+                    </button>
+                    <a href="/main/ai-knowledge" className="text-[11px] text-slate-500 hover:text-slate-900 underline">
+                      前往集團知識庫中心
+                    </a>
+                  </div>
                 </div>
                 {kbDocs.length === 0 ? (
                   <div className="text-[11px] text-slate-500">目前權限範圍內尚無可掛載的知識文件。</div>
@@ -1172,7 +1185,13 @@ export default function AiStudioPage(): ReactElement {
               </div>
             </div>
 
-            <div className="bg-slate-200/70 min-h-[680px] flex justify-center p-3">
+            <div className="relative bg-slate-200/70 min-h-[680px] flex justify-center p-3">
+              {(generating || iterating) && streamStatus && (
+                <div className="absolute inset-x-6 top-6 z-10 rounded-xl bg-slate-900/90 text-white px-4 py-2.5 text-xs flex items-center justify-between shadow-lg">
+                  <span>{streamStatus}</span>
+                  <RefreshCwIcon className="w-3.5 h-3.5 animate-spin shrink-0 ml-2" />
+                </div>
+              )}
               {rightTab === 'preview' ? (
                 current.html_code ? (
                   <iframe
