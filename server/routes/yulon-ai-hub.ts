@@ -2205,6 +2205,338 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
+  function ensureKpiPrefsTable(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_user_kpi_prefs (
+        user_key TEXT PRIMARY KEY,
+        kpi_ids TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  function classifyPortalGroup(bu: string): string {
+    if (bu === '數位發展處' || bu === '資訊暨資安處' || bu === '人資處') return bu;
+    if (bu === '裕隆集團總部') return '公用';
+    return '跨事業體';
+  }
+
+  function resolveIconTone(id: string, group: string): { iconKey: string; colorTone: string } {
+    if (id.includes('knowledge')) return { iconKey: 'book', colorTone: 'indigo' };
+    if (id.includes('gateway')) return { iconKey: 'server', colorTone: 'slate' };
+    if (id.includes('asset-hub')) return { iconKey: 'layers', colorTone: 'blue' };
+    if (group === '數位發展處') return { iconKey: 'sparkles', colorTone: 'sky' };
+    if (group === '資訊暨資安處') return { iconKey: 'shield', colorTone: 'rose' };
+    if (group === '人資處') return { iconKey: 'users', colorTone: 'emerald' };
+    if (group === '跨事業體') return { iconKey: 'building', colorTone: 'amber' };
+    return { iconKey: 'bot', colorTone: 'blue' };
+  }
+
+  router.get('/ai-hub/portal-data', async (c) => {
+    const authUser = await resolveAuthUser(c);
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      ensureFavoritesTable(db);
+      ensureKpiPrefsTable(db);
+
+      const publishedArtifacts = db
+        .prepare("SELECT id, title, description, business_unit, model, owner_email, updated_at FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility = 'public') ORDER BY updated_at DESC")
+        .all() as any[];
+      const privateArtifacts = authUser
+        ? (db
+            .prepare("SELECT id, title, description, business_unit, model, owner_email, updated_at FROM ai_web_artifacts WHERE visibility = 'private' AND owner_email = ? ORDER BY updated_at DESC")
+            .all(authUser.email) as any[])
+        : [];
+      const pendingReviewCount = (
+        db.prepare("SELECT count(*) as c FROM ai_web_artifacts WHERE status = 'pending_review'").get() as { c: number }
+      ).c;
+      const expiringSoonCount = (
+        db
+          .prepare(
+            "SELECT count(*) as c FROM ai_web_artifacts WHERE status = 'published' AND (visibility IS NULL OR visibility = 'public') AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= ?",
+          )
+          .get(addDaysIso(14)) as { c: number }
+      ).c;
+
+      const promptCount = (db.prepare('SELECT count(*) as c FROM ai_prompts').get() as { c: number }).c;
+      const skillCount = (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
+      const kbCount = (db.prepare('SELECT count(*) as c FROM ai_knowledge_bases').get() as { c: number }).c;
+      const modelCount = (db.prepare('SELECT count(*) as c FROM ai_models').get() as { c: number }).c;
+
+      const userKey = authUser?.email?.toLowerCase() || '__default__';
+      const favRow = db.prepare('SELECT app_ids FROM ai_user_favorites WHERE user_key = ?').get(userKey) as
+        | { app_ids?: string }
+        | undefined;
+      let favorites: string[] = [];
+      if (favRow?.app_ids) {
+        try {
+          const parsed = JSON.parse(favRow.app_ids);
+          if (Array.isArray(parsed)) favorites = parsed.map(String).slice(0, 6);
+        } catch {
+          favorites = [];
+        }
+      }
+
+      const defaultKpiIds = [
+        'kpi-published-apps',
+        'kpi-pending-review',
+        'kpi-expiring-soon',
+        'kpi-kb-docs',
+        'kpi-hq-digital',
+        'kpi-hq-infosec',
+      ];
+      const kpiRow = db.prepare('SELECT kpi_ids FROM ai_user_kpi_prefs WHERE user_key = ?').get(userKey) as
+        | { kpi_ids?: string }
+        | undefined;
+      let kpiIds: string[] = defaultKpiIds;
+      if (kpiRow?.kpi_ids) {
+        try {
+          const parsed = JSON.parse(kpiRow.kpi_ids);
+          if (Array.isArray(parsed) && parsed.length > 0) kpiIds = parsed.map(String).slice(0, 6);
+        } catch {
+          kpiIds = defaultKpiIds;
+        }
+      }
+
+      const apps = [
+        ...publishedArtifacts.map((a) => {
+          const bu = a.business_unit || '裕隆集團總部';
+          const group = classifyPortalGroup(bu);
+          const { iconKey, colorTone } = resolveIconTone(a.id, group);
+          return {
+            id: a.id,
+            title: a.title,
+            bu,
+            group,
+            author: resolveAuthorDisplay(db, a.owner_email, bu),
+            desc: a.description || '已通過審核發佈之部門專屬 AI 互動工具。',
+            url: `/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
+            external: true,
+            iconKey,
+            colorTone,
+          };
+        }),
+        {
+          id: 'group-ai-knowledge-rag',
+          title: '集團知識庫中心',
+          bu: '裕隆集團總部',
+          group: '公用',
+          author: '集團 AI 治理團隊',
+          desc: '集中檢索各事業體標準規範與作業手冊，提供附來源依據之精準問答。',
+          url: '/ai-knowledge',
+          external: false,
+          iconKey: 'book',
+          colorTone: 'indigo',
+        },
+        {
+          id: 'mcp-copilot-gateway',
+          title: '企業 AI 整合閘道',
+          bu: '裕隆集團總部',
+          group: '公用',
+          author: '集團 AI 治理團隊',
+          desc: '整合 M365 Copilot 與 Google Gemini Enterprise，依員工權限安全派發跨部門工單。',
+          url: '/ai-gateway',
+          external: false,
+          iconKey: 'server',
+          colorTone: 'slate',
+        },
+        {
+          id: 'group-ai-asset-hub',
+          title: '集團 AI 資產全景',
+          bu: '裕隆集團總部',
+          group: '公用',
+          author: '集團 AI 治理團隊',
+          desc: '跨事業體檢索標準提示詞、共用技能、知識庫與合規審查進度。',
+          url: '/ai-hub',
+          external: false,
+          iconKey: 'layers',
+          colorTone: 'blue',
+        },
+      ];
+
+      const privateApps = privateArtifacts.map((a) => {
+        const bu = a.business_unit || '裕隆集團總部';
+        return {
+          id: a.id,
+          title: a.title,
+          bu,
+          group: '我的私有',
+          author: resolveAuthorDisplay(db, a.owner_email, bu),
+          desc: a.description || '個人專用 AI 工具，僅建立者本人可開啟使用。',
+          url: `/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
+          external: true,
+          iconKey: 'lock',
+          colorTone: 'slate',
+        };
+      });
+
+      const nowTime = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+      const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const digitalCount = apps.filter((a) => a.group === '數位發展處').length;
+      const infosecCount = apps.filter((a) => a.group === '資訊暨資安處').length;
+      const hrCount = apps.filter((a) => a.group === '人資處').length;
+      const crossCount = apps.filter((a) => a.group === '跨事業體').length;
+
+      const kpis = [
+        {
+          id: 'kpi-published-apps',
+          title: '已發佈共享應用',
+          value: String(apps.length),
+          unit: '項',
+          delta: '全集團可取用',
+          tone: 'blue',
+          subtitle: '含總管理處與跨事業體',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-pending-review',
+          title: '待審核工具案件',
+          value: String(pendingReviewCount),
+          unit: '件',
+          delta: pendingReviewCount === 0 ? '目前無積壓' : '待主管核准',
+          tone: pendingReviewCount > 0 ? 'amber' : 'emerald',
+          subtitle: '公開發佈送審佇列',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-expiring-soon',
+          title: '14 天內到期覆核',
+          value: String(expiringSoonCount),
+          unit: '件',
+          delta: expiringSoonCount === 0 ? '合規正常' : '需週期覆核',
+          tone: expiringSoonCount > 0 ? 'rose' : 'emerald',
+          subtitle: '90 天週期治理檢核',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-kb-docs',
+          title: '已掛載知識文件',
+          value: String(kbCount),
+          unit: '份',
+          delta: '跨處室共享檢索',
+          tone: 'indigo',
+          subtitle: '標準規章與作業手冊',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-hq-digital',
+          title: '數位發展處工具',
+          value: String(digitalCount),
+          unit: '項',
+          delta: '試點處室上線',
+          tone: 'sky',
+          subtitle: '提案與轉型效益工具',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-hq-infosec',
+          title: '資訊暨資安處工具',
+          value: String(infosecCount),
+          unit: '項',
+          delta: '合規把關',
+          tone: 'rose',
+          subtitle: '資安檢核與風險分級',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-hq-hr',
+          title: '人資處工具',
+          value: String(hrCount),
+          unit: '項',
+          delta: '人才招募支援',
+          tone: 'emerald',
+          subtitle: '職缺設計與面談題庫',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-cross-bu',
+          title: '跨事業體應用',
+          value: String(crossCount),
+          unit: '項',
+          delta: '子公司共享',
+          tone: 'amber',
+          subtitle: '格上、裕電、裕融、裕日車',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-prompts',
+          title: '標準提示詞資產',
+          value: String(promptCount),
+          unit: '則',
+          delta: '可一鍵匯入',
+          tone: 'blue',
+          subtitle: '總部核定指令範本',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-skills',
+          title: '企業技能庫',
+          value: String(skillCount),
+          unit: '項',
+          delta: '標準化能力模組',
+          tone: 'indigo',
+          subtitle: '可複用工作流程元件',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-private-tools',
+          title: '個人私有工具',
+          value: String(privateApps.length),
+          unit: '項',
+          delta: '免審核即用',
+          tone: 'slate',
+          subtitle: '僅建立者本人可見',
+          updatedAt: nowStamp,
+        },
+        {
+          id: 'kpi-models',
+          title: '集團算力模型',
+          value: String(modelCount),
+          unit: '個',
+          delta: '內網安全託管',
+          tone: 'emerald',
+          subtitle: '統一閘道調度',
+          updatedAt: nowStamp,
+        },
+      ];
+
+      return c.json({
+        apps,
+        privateApps,
+        kpis,
+        favorites,
+        kpiIds,
+        defaultKpiIds,
+        fetchedAt: nowTime,
+        user: authUser,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.put('/ai-hub/portal/kpi-prefs', async (c) => {
+    const authUser = await resolveAuthUser(c);
+    const userKey = authUser?.email?.toLowerCase() || '__default__';
+    const body = await c.req.json().catch(() => ({}));
+    const rawIds = Array.isArray(body.kpi_ids) ? body.kpi_ids : [];
+    const cleaned = Array.from(new Set(rawIds.map((x: any) => String(x || '').trim()).filter(Boolean))).slice(0, 6);
+    const now = new Date().toISOString();
+    const db = getDb();
+    try {
+      ensureKpiPrefsTable(db);
+      db.prepare('INSERT OR REPLACE INTO ai_user_kpi_prefs (user_key, kpi_ids, updated_at) VALUES (?, ?, ?)').run(
+        userKey,
+        JSON.stringify(cleaned),
+        now,
+      );
+      return c.json({ success: true, data: cleaned });
+    } finally {
+      db.close();
+    }
+  });
+
   router.get('/ai-hub/marketplace/render', async (c) => {
     const authUser = await resolveAuthUser(c);
     const db = getDb();
