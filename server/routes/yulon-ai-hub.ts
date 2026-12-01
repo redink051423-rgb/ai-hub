@@ -1618,6 +1618,156 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     });
   });
 
+  function applyLocalHtmlIteration(html: string, instruction: string): { html: string; reply: string } | null {
+    const instr = instruction.trim();
+    if (!html) return null;
+    if (/藍|blue/i.test(instr)) {
+      const next = html
+        .replace(/bg-\[#D5001C\]/g, 'bg-sky-600')
+        .replace(/hover:bg-\[#B00017\]/g, 'hover:bg-sky-700')
+        .replace(/focus:border-\[#D5001C\]/g, 'focus:border-sky-600')
+        .replace(/#D5001C/g, '#0284c7');
+      if (next !== html) {
+        return { html: next, reply: '已將主要按鈕與強調色調整為專業藍色系，請於右側確認預覽。' };
+      }
+    }
+    if (/下載|匯出|txt|export/i.test(instr) && !html.includes('id="yulon-export-txt-btn"')) {
+      const btnSnippet =
+        `<button id="yulon-export-txt-btn" type="button" onclick="(function(){var o=document.getElementById('output-area');var t=o?o.innerText:'';var b=new Blob([t],{type:'text/plain;charset=utf-8'});var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='ai-result.txt';a.click();})()" class="mt-2 inline-flex items-center text-xs px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700">下載結果 (.txt)</button></body>`;
+      if (html.includes('</body>')) {
+        return {
+          html: html.replace('</body>', btnSnippet),
+          reply: '已於畫面底部加入「下載結果 (.txt)」按鈕。',
+        };
+      }
+    }
+    if (/字數|count|統計/i.test(instr) && !html.includes('id="yulon-char-count"')) {
+      const scriptSnippet =
+        `<div id="yulon-char-count" style="font-size:11px;color:#64748b;margin-top:4px;text-align:right;">已輸入 0 字</div><script>(function(){var ta=document.querySelector('textarea');var el=document.getElementById('yulon-char-count');if(ta&&el){var upd=function(){el.textContent='已輸入 '+ta.value.length+' 字';};ta.addEventListener('input',upd);upd();}})();</script></body>`;
+      if (html.includes('</body>')) {
+        return {
+          html: html.replace('</body>', scriptSnippet),
+          reply: '已為輸入區加上即時字數統計顯示。',
+        };
+      }
+    }
+    return null;
+  }
+
+  router.post('/ai-hub/artifacts/iterate', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `artifact-${Date.now()}`;
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'AI 互動工具';
+    const businessUnit =
+      typeof body.business_unit === 'string' && body.business_unit.trim() ? body.business_unit.trim() : '裕隆集團總部';
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'qwen3.8-27b';
+    const systemPrompt = typeof body.system_prompt === 'string' ? body.system_prompt : '';
+    const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
+    const history = Array.isArray(body.history) ? body.history.slice(-6) : [];
+    let baseHtml = typeof body.current_html === 'string' ? body.current_html : '';
+
+    if (!instruction) {
+      return c.json({ success: false, error: '請輸入要修改的畫面或功能需求。' }, 400);
+    }
+
+    if (!baseHtml.trim()) {
+      baseHtml = buildStarterArtifactHtml({
+        id,
+        title,
+        businessUnit,
+        model,
+        systemPrompt,
+        uiPrompt: instruction,
+      });
+    }
+
+    const iterSystem = [
+      '你是前端互動工具開發工程師。請根據使用者的修改要求，更新提供的單檔 HTML。',
+      '規則：',
+      '1. 只輸出完整的 HTML 程式碼（從 <!DOCTYPE html> 到 </html>），不要附加解釋文字或 Markdown 圍欄。',
+      '2. 保留原有的 fetch("/main/api/ai-hub/chat", ...) 呼叫與關鍵元件 ID，不可破壞後端串接。',
+      '3. 所有介面文案使用臺灣繁體中文，禁止使用 Emoji。',
+    ].join('\n');
+
+    const historyText = history
+      .map((m: any) => `${m.role === 'user' ? '需求' : '結果'}：${String(m.text || '').slice(0, 160)}`)
+      .join('\n');
+
+    const userMsg = [
+      historyText ? `近期對話脈絡：\n${historyText}\n` : '',
+      `目前 HTML：\n${baseHtml.slice(0, 14000)}`,
+      `\n本次修改要求：${instruction} /no_think`,
+    ].join('\n');
+
+    try {
+      const callIterate = (targetModel: string, timeoutMs: number) =>
+        fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+          method: 'POST',
+          headers: getQwenHeaders(),
+          body: JSON.stringify({
+            model: targetModel,
+            messages: [
+              { role: 'system', content: iterSystem },
+              { role: 'user', content: userMsg },
+            ],
+            temperature: 0.2,
+            max_tokens: 4000,
+          }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+
+      let usedModel = model;
+      let resp: Response;
+      try {
+        resp = await callIterate(usedModel, usedModel === 'qwen3.8-27b' ? 35000 : 8000);
+      } catch (err: any) {
+        if (usedModel !== 'qwen3.8-27b') {
+          usedModel = 'qwen3.8-27b';
+          resp = await callIterate(usedModel, 35000);
+        } else {
+          throw err;
+        }
+      }
+
+      if (resp.ok) {
+        const json: any = await resp.json();
+        let raw = String(json?.choices?.[0]?.message?.content || '').trim();
+        raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+        raw = raw.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+        const docIdx = raw.search(/<!doctype\s+html|<html/i);
+        const endIdx = raw.toLowerCase().lastIndexOf('</html>');
+        if (docIdx >= 0 && endIdx > docIdx) {
+          const cleanHtml = raw.slice(docIdx, endIdx + 7);
+          return c.json({
+            success: true,
+            html_code: cleanHtml,
+            generatedBy: usedModel,
+            reply: `已依你的指令「${instruction}」完成介面更新，請於右側確認預覽效果。`,
+          });
+        }
+      }
+    } catch {
+      // fall through to safe local patch
+    }
+
+    const localPatch = applyLocalHtmlIteration(baseHtml, instruction);
+    if (localPatch) {
+      return c.json({
+        success: true,
+        html_code: localPatch.html,
+        generatedBy: 'local-patch',
+        reply: localPatch.reply,
+      });
+    }
+
+    return c.json({
+      success: true,
+      html_code: baseHtml,
+      generatedBy: 'unchanged',
+      reply: '內網模型目前忙碌或未回傳完整頁面，已保留您原本的畫面。建議簡化修改描述再試一次，或展開右上角「進階設定」微調程式碼。',
+    });
+  });
+
   // =========================================================================
   // 10. Enterprise MCP / OpenAPI Action Gateway (Bridging Copilot/Gemini <-> NocoBase 2)
   // =========================================================================

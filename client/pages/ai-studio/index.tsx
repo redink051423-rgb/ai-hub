@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactElement } from 'react';
+import { useState, useEffect, useRef, type ChangeEvent, type ReactElement } from 'react';
 import { PageContainer } from '#components/page-container';
 import { PageHeader } from '#components/page-header';
 import { Button } from '#components/ui/button';
@@ -28,6 +28,9 @@ import {
   MonitorIcon,
   TabletIcon,
   BookOpenIcon,
+  UploadIcon,
+  RotateCcwIcon,
+  MessageSquareTextIcon,
 } from 'lucide-react';
 
 interface ArtifactRecord {
@@ -170,10 +173,15 @@ export default function AiStudioPage(): ReactElement {
 
   const [loadingList, setLoadingList] = useState<boolean>(false);
   const [generating, setGenerating] = useState<boolean>(false);
+  const [iterating, setIterating] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [reviewing, setReviewing] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+  const [previousHtml, setPreviousHtml] = useState<string>('');
+  const [chatPrompt, setChatPrompt] = useState<string>('');
+  const [chatHistory, setChatHistory] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: 'info' | 'success' | 'error'; text: string } | null>(null);
 
@@ -251,8 +259,95 @@ export default function AiStudioPage(): ReactElement {
 
   const handleSelectArtifact = (item: ArtifactRecord) => {
     setCurrent(item);
+    setPreviousHtml('');
+    setChatHistory([]);
     setPreviewKey((k) => k + 1);
     setFeedback(null);
+  };
+
+  const handleUploadHtmlFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      setFeedback({ type: 'error', text: 'HTML 檔案大小請控制在 512KB 以內。' });
+      return;
+    }
+    const text = await file.text();
+    if (!text.trim()) {
+      setFeedback({ type: 'error', text: '上傳的檔案內容為空。' });
+      return;
+    }
+    if (current.html_code) setPreviousHtml(current.html_code);
+    const baseName = file.name.replace(/\.(html?|HTML?)$/, '');
+    setCurrent((prev) => ({
+      ...prev,
+      title: prev.title === '新建立的 AI 工具' && baseName ? baseName : prev.title,
+      html_code: text,
+    }));
+    setRightTab('preview');
+    setPreviewKey((k) => k + 1);
+    setFeedback({ type: 'success', text: `已載入本機 HTML 檔案「${file.name}」，可於右側直接預覽或繼續微調。` });
+  };
+
+  const handleIterateHtml = async (overrideInstruction?: string) => {
+    if (!activeUser || iterating) return;
+    const instr = (overrideInstruction ?? chatPrompt).trim();
+    if (!instr) return;
+    if (!overrideInstruction) setChatPrompt('');
+    const nextHistory = [...chatHistory, { role: 'user' as const, text: instr }];
+    setChatHistory(nextHistory);
+    setIterating(true);
+    try {
+      const res = await fetch('/main/api/ai-hub/artifacts/iterate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          id: current.id,
+          title: current.title,
+          business_unit: activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu,
+          model: current.model,
+          system_prompt: current.system_prompt,
+          current_html: current.html_code,
+          instruction: instr,
+          history: nextHistory.slice(-6),
+        }),
+      });
+      const json = await res.json();
+      if (json.success && json.html_code) {
+        if (current.html_code && json.html_code !== current.html_code) {
+          setPreviousHtml(current.html_code);
+        }
+        setCurrent((prev) => ({ ...prev, html_code: json.html_code }));
+        setRightTab('preview');
+        setPreviewKey((k) => k + 1);
+        setChatHistory((prev) => [
+          ...prev,
+          { role: 'assistant', text: json.reply || '已完成介面調整。' },
+        ]);
+      } else {
+        setChatHistory((prev) => [
+          ...prev,
+          { role: 'assistant', text: json.error || '無法套用此次修改，請再試一次。' },
+        ]);
+      }
+    } catch (err: any) {
+      setChatHistory((prev) => [
+        ...prev,
+        { role: 'assistant', text: '連線失敗：' + (err?.message || '網路異常') },
+      ]);
+    } finally {
+      setIterating(false);
+    }
+  };
+
+  const handleUndoHtml = () => {
+    if (!previousHtml) return;
+    setCurrent((prev) => ({ ...prev, html_code: previousHtml }));
+    setPreviousHtml('');
+    setPreviewKey((k) => k + 1);
+    setFeedback({ type: 'info', text: '已復原至上一版工具介面。' });
   };
 
   const handleToggleKbDoc = (docId: string) => {
@@ -867,10 +962,27 @@ export default function AiStudioPage(): ReactElement {
           </Card>
 
           <Card>
-            <CardHeader className="py-3 px-4 border-b border-slate-100">
+            <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between gap-2">
               <CardTitle className="text-sm font-bold text-slate-900">
-                步驟 3：自然語言畫面需求
+                步驟 3：自然語言畫面需求與對話微調
               </CardTitle>
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".html,.htm"
+                  className="hidden"
+                  onChange={(e) => void handleUploadHtmlFile(e)}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700"
+                >
+                  <UploadIcon className="w-3.5 h-3.5" />
+                  上傳 HTML 檔案
+                </button>
+              </div>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -899,7 +1011,7 @@ export default function AiStudioPage(): ReactElement {
                 spellCheck={false}
                 value={current.ui_prompt}
                 onChange={(e) => setCurrent({ ...current, ui_prompt: e.target.value })}
-                placeholder="描述介面排版與欄位需求..."
+                placeholder="描述介面排版與欄位需求，或點擊右上角直接上傳現成 HTML 檔案..."
                 className="w-full text-xs border border-slate-200 rounded-lg p-2.5 focus:outline-none focus:border-[#D5001C]"
               />
 
@@ -912,6 +1024,66 @@ export default function AiStudioPage(): ReactElement {
                 <Wand2Icon className="w-4 h-4 mr-1.5" />
                 {generating ? '正在生成工具介面...' : '以自然語言生成 / 更新介面'}
               </Button>
+
+              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                    <MessageSquareTextIcon className="w-3.5 h-3.5 text-slate-500" />
+                    對話式介面微調
+                  </span>
+                  <span className="text-[11px] text-slate-400">連續下達修改指令即時更新</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    '改為藍色專業配色',
+                    '新增結果下載 .txt 按鈕',
+                    '輸入區加上即時字數統計',
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={iterating}
+                      onClick={() => void handleIterateHtml(preset)}
+                      className="text-[11px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 disabled:opacity-50"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                {chatHistory.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 text-[11px]">
+                    {chatHistory.map((m, idx) => (
+                      <div
+                        key={idx}
+                        className={m.role === 'user' ? 'text-slate-900 font-medium' : 'text-slate-600'}
+                      >
+                        {m.role === 'user' ? '指令：' : '助理：'}
+                        {m.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <Input
+                    value={chatPrompt}
+                    onChange={(e) => setChatPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleIterateHtml();
+                    }}
+                    placeholder="輸入修改要求，例如：把送出按鈕改藍色並加上匯出按鈕..."
+                    className="h-8 text-xs flex-1"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={iterating || !chatPrompt.trim()}
+                    onClick={() => void handleIterateHtml()}
+                    className="h-8 text-xs bg-[#D5001C] hover:bg-[#B00017] text-white shrink-0"
+                  >
+                    {iterating ? '調整中...' : '套用修改'}
+                  </Button>
+                </div>
+              </div>
             </CardContent>
           </Card>
         </div>
@@ -987,6 +1159,17 @@ export default function AiStudioPage(): ReactElement {
                     >
                       <RefreshCwIcon className="w-3.5 h-3.5" />
                     </button>
+                    {previousHtml && (
+                      <button
+                        type="button"
+                        onClick={handleUndoHtml}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white text-[11px] text-slate-600 hover:text-slate-900"
+                        title="復原上一版"
+                      >
+                        <RotateCcwIcon className="w-3 h-3" />
+                        復原上一版
+                      </button>
+                    )}
                   </>
                 )}
               </div>
