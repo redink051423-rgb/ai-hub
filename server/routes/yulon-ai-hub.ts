@@ -2098,7 +2098,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
                 { role: 'user', content: userMsg },
               ],
               temperature: 0.25,
-              max_tokens: 4500,
+              max_tokens: 2200,
             }),
             signal: AbortSignal.timeout(95000),
           });
@@ -2128,9 +2128,13 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
               if (payload === '[DONE]') continue;
               try {
                 const parsed = JSON.parse(payload);
-                const delta = parsed?.choices?.[0]?.delta?.content;
+                const choiceDelta = parsed?.choices?.[0]?.delta;
+                const delta = choiceDelta?.content;
+                const reasoningDelta = choiceDelta?.reasoning_content;
                 if (typeof delta === 'string' && delta.length > 0) {
                   fullRaw += delta;
+                }
+                if ((typeof delta === 'string' && delta.length > 0) || (typeof reasoningDelta === 'string' && reasoningDelta.length > 0)) {
                   const now = Date.now();
                   if (now - lastEmit >= 250) {
                     lastEmit = now;
