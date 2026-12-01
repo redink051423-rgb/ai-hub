@@ -1313,20 +1313,34 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     <main class="grid grid-cols-1 lg:grid-cols-12 gap-4">
       <section class="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3.5">
         ${fieldsHtml}
+        <div class="pt-2 border-t border-slate-100 space-y-1.5">
+          <label class="block text-xs font-bold text-slate-700">附件分析（選填，支援 PDF / Word / Excel / CSV / TXT）</label>
+          <div class="flex items-center gap-2">
+            <input id="attach-file" type="file" accept=".pdf,.docx,.xlsx,.xls,.csv,.txt,.md,.json" class="text-[11px] text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-md file:border file:border-slate-200 file:text-[11px] file:bg-slate-50 file:text-slate-700 hover:file:bg-slate-100 w-full" />
+            <button id="clear-attach-btn" type="button" class="hidden text-[11px] text-slate-500 hover:text-rose-600 shrink-0">清除</button>
+          </div>
+          <div id="attach-status" class="text-[11px] text-slate-500"></div>
+        </div>
         <button id="run-btn" type="button" class="w-full bg-[#D5001C] hover:bg-[#B00017] text-white text-xs font-bold py-2.5 px-4 rounded-lg transition-colors">
           ${safeSubmit}
         </button>
       </section>
 
       <section class="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 shadow-sm flex flex-col">
-        <div class="flex items-center justify-between border-b border-slate-100 pb-2.5 mb-3">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-2.5 mb-3 gap-2">
           <span class="text-xs font-bold text-slate-800">${safeOutTitle}</span>
-          <button id="copy-btn" type="button" class="text-[11px] bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-md">
-            一鍵複製
-          </button>
+          <div class="flex items-center gap-1.5">
+            <button id="copy-btn" type="button" class="text-[11px] bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-md">
+              一鍵複製
+            </button>
+            <button id="download-btn" type="button" class="text-[11px] bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-md">
+              下載報告
+            </button>
+          </div>
         </div>
         <div id="status-bar" class="hidden text-xs mb-2 px-3 py-2 rounded-lg"></div>
-        <pre id="output-area" class="flex-1 min-h-[280px] whitespace-pre-wrap text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">尚未執行。請填寫左側欄位並點擊「${safeSubmit}」。</pre>
+        <div id="output-area" class="flex-1 min-h-[280px] text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3.5 leading-relaxed space-y-2 overflow-y-auto">尚未執行。請填寫左側欄位或上傳附件後點擊「${safeSubmit}」。</div>
+        <div id="history-bar" class="hidden mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500"></div>
         <div id="rag-sources" class="hidden mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-1"></div>
       </section>
     </main>
@@ -1339,8 +1353,24 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
     const runBtn = document.getElementById('run-btn');
     const copyBtn = document.getElementById('copy-btn');
+    const downloadBtn = document.getElementById('download-btn');
     const outputArea = document.getElementById('output-area');
     const statusBar = document.getElementById('status-bar');
+    const attachInput = document.getElementById('attach-file');
+    const clearAttachBtn = document.getElementById('clear-attach-btn');
+    const attachStatus = document.getElementById('attach-status');
+    const historyBar = document.getElementById('history-bar');
+
+    let attachedText = '';
+    let attachedFilename = '';
+    let lastRawReply = '';
+    const runHistory = [];
+
+    function apiBase(path) {
+      return (window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin + path
+        : 'http://localhost:13000' + path;
+    }
 
     function setStatus(msg, isError) {
       statusBar.textContent = msg;
@@ -1348,6 +1378,73 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         ? 'text-xs mb-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700'
         : 'text-xs mb-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700';
       statusBar.classList.remove('hidden');
+    }
+
+    function formatReplyHtml(md) {
+      const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const lines = esc(md).split('\\n');
+      return lines.map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return '<div class="h-1"></div>';
+        let html = trimmed.replace(/\\*\\*(.+?)\\*\\*/g, '<strong class="font-semibold text-slate-900">$1</strong>');
+        if (/^#{1,3}\\s+/.test(html)) {
+          return '<div class="text-sm font-bold text-slate-900 pt-1">' + html.replace(/^#{1,3}\\s+/, '') + '</div>';
+        }
+        if (/^[-*]\\s+/.test(html)) {
+          return '<div class="pl-3">• ' + html.slice(2) + '</div>';
+        }
+        return '<div>' + html + '</div>';
+      }).join('');
+    }
+
+    function renderHistoryBar() {
+      if (!historyBar || runHistory.length === 0) return;
+      historyBar.classList.remove('hidden');
+      historyBar.innerHTML = '<span>本次紀錄：</span>' + runHistory.map((item, idx) =>
+        '<button type="button" data-hidx="' + idx + '" class="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-700">' + item.time + '</button>'
+      ).join('');
+      historyBar.querySelectorAll('button[data-hidx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = runHistory[Number(btn.getAttribute('data-hidx'))];
+          if (!item) return;
+          lastRawReply = item.reply;
+          outputArea.innerHTML = formatReplyHtml(item.reply);
+        });
+      });
+    }
+
+    if (attachInput) {
+      attachInput.addEventListener('change', async () => {
+        const file = attachInput.files && attachInput.files[0];
+        if (!file) return;
+        attachStatus.textContent = '正在解析「' + file.name + '」...';
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          const r = await fetch(apiBase('/main/api/ai-hub/parse-upload'), { method: 'POST', body: fd });
+          const j = await r.json();
+          if (j.success && j.text) {
+            attachedText = j.text;
+            attachedFilename = file.name;
+            attachStatus.textContent = '已載入「' + file.name + '」（約 ' + j.charCount + ' 字）';
+            clearAttachBtn.classList.remove('hidden');
+          } else {
+            attachStatus.textContent = '解析失敗：' + (j.error || '不支援的格式');
+          }
+        } catch (err) {
+          attachStatus.textContent = '上傳失敗：' + (err.message || err);
+        }
+      });
+    }
+
+    if (clearAttachBtn) {
+      clearAttachBtn.addEventListener('click', () => {
+        attachedText = '';
+        attachedFilename = '';
+        if (attachInput) attachInput.value = '';
+        attachStatus.textContent = '';
+        clearAttachBtn.classList.add('hidden');
+      });
     }
 
     function collectFormSummary() {
@@ -1361,6 +1458,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         const checked = Array.from(grp.querySelectorAll('input:checked')).map((i) => i.value);
         lines.push(label + '：' + (checked.length > 0 ? checked.join('、') : '（未勾選）'));
       });
+      if (attachedText) {
+        lines.push('\\n附件檔案（' + attachedFilename + '）內容：\\n' + attachedText.slice(0, 12000));
+      }
       return lines.join('\\n');
     }
 
@@ -1372,23 +1472,24 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       outputArea.textContent = '正在生成回覆，請稍候...';
 
       try {
-        const apiUrl = (window.location.origin && window.location.origin !== 'null')
-          ? window.location.origin + '/main/api/ai-hub/chat'
-          : 'http://localhost:13000/main/api/ai-hub/chat';
-        const resp = await fetch(apiUrl, {
+        const resp = await fetch(apiBase('/main/api/ai-hub/chat'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             artifactId: ARTIFACT_ID,
             model: MODEL_NAME,
             systemPrompt: FALLBACK_SYSTEM_PROMPT,
-            prompt: summary
+            prompt: summary + '\\n/no_think'
           })
         });
         const json = await resp.json();
         const ragBox = document.getElementById('rag-sources');
         if (json.success && json.reply) {
-          outputArea.textContent = json.reply;
+          lastRawReply = json.reply;
+          outputArea.innerHTML = formatReplyHtml(json.reply);
+          runHistory.unshift({ time: new Date().toLocaleTimeString('zh-TW', { hour12: false }), reply: json.reply });
+          if (runHistory.length > 5) runHistory.pop();
+          renderHistoryBar();
           setStatus('推論完成', false);
           if (ragBox && Array.isArray(json.ragSources) && json.ragSources.length > 0) {
             ragBox.innerHTML = '<div class="font-semibold text-slate-700">引用知識庫依據：</div>' + json.ragSources.map(function(s) {
@@ -1413,12 +1514,22 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
     copyBtn.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(outputArea.textContent || '');
+        await navigator.clipboard.writeText(lastRawReply || outputArea.innerText || '');
         copyBtn.textContent = '已複製';
         setTimeout(() => { copyBtn.textContent = '一鍵複製'; }, 1500);
       } catch {
         setStatus('瀏覽器不允許自動複製，請手動選取文字。', true);
       }
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      const content = lastRawReply || outputArea.innerText || '';
+      if (!content) return;
+      const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = ARTIFACT_ID + '-report.md';
+      a.click();
     });
   </script>
 </body>
@@ -1506,6 +1617,49 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       fields,
     };
   }
+
+  router.post('/ai-hub/parse-upload', async (c) => {
+    try {
+      const formData = await c.req.formData();
+      const file = formData.get('file');
+      if (!file || !(file instanceof File)) {
+        return c.json({ success: false, error: '未收到上傳檔案' }, 400);
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        return c.json({ success: false, error: '檔案大小不可超過 10MB' }, 400);
+      }
+      const ext = path.extname(file.name).toLowerCase();
+      const buf = Buffer.from(await file.arrayBuffer());
+      let extracted = '';
+      if (['.txt', '.md', '.csv', '.json', '.log'].includes(ext)) {
+        extracted = buf.toString('utf8');
+      } else if (['.pdf', '.docx', '.xlsx', '.xls'].includes(ext)) {
+        const tmpPath = path.join(os.tmpdir(), `yulon-tool-${Date.now()}${ext}`);
+        await fs.promises.writeFile(tmpPath, buf);
+        try {
+          const { stdout } = await execFileAsync('python', [parseDocScriptPath, tmpPath, ext], {
+            timeout: 45000,
+            maxBuffer: 20 * 1024 * 1024,
+            env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+          });
+          extracted = stdout;
+        } finally {
+          await fs.promises.unlink(tmpPath).catch(() => undefined);
+        }
+      } else {
+        return c.json({ success: false, error: '目前支援 PDF、Word、Excel、CSV、TXT、Markdown 檔案' }, 400);
+      }
+      const clean = extracted.trim();
+      return c.json({
+        success: true,
+        filename: file.name,
+        charCount: clean.length,
+        text: clean.slice(0, 20000),
+      });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || '檔案解析失敗' }, 500);
+    }
+  });
 
   router.post('/ai-hub/artifacts/generate', async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -1681,69 +1835,142 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       });
     }
 
+    const fieldMatches = Array.from(baseHtml.matchAll(/data-field-label="([^"]+)"/g)).map((m) => m[1]);
+    const h1Match = baseHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    const currentH1 = h1Match ? h1Match[1].replace(/<[^>]+>/g, '').trim() : title;
+
     const iterSystem = [
-      '你是前端互動工具開發工程師。請根據使用者的修改要求，更新提供的單檔 HTML。',
-      '規則：',
-      '1. 只輸出完整的 HTML 程式碼（從 <!DOCTYPE html> 到 </html>），不要附加解釋文字或 Markdown 圍欄。',
-      '2. 保留原有的 fetch("/main/api/ai-hub/chat", ...) 呼叫與關鍵元件 ID，不可破壞後端串接。',
-      '3. 所有介面文案使用臺灣繁體中文，禁止使用 Emoji。',
+      '你是前端工具介面修改助理。請只輸出一個純 JSON 物件（不要任何說明或 Markdown 圍欄），依使用者的修改要求回傳要套用的變更：',
+      '{"reply":"繁體中文簡短說明已修改項目","new_title":"","new_subtitle":"","notice_banner":"","new_submit_label":"","accent":"blue|red|emerald|unchanged","add_fields":[{"id":"f_new","label":"欄位名","type":"text|textarea|number|select","options":["選項A","選項B"],"placeholder":""}]}',
+      '不需修改的字串欄位請留空 ""，不需新增欄位則 add_fields 回傳 []。禁止 Emoji。',
     ].join('\n');
 
     const historyText = history
-      .map((m: any) => `${m.role === 'user' ? '需求' : '結果'}：${String(m.text || '').slice(0, 160)}`)
+      .map((m: any) => `${m.role === 'user' ? '需求' : '結果'}：${String(m.text || '').slice(0, 120)}`)
       .join('\n');
 
     const userMsg = [
-      historyText ? `近期對話脈絡：\n${historyText}\n` : '',
-      `目前 HTML：\n${baseHtml.slice(0, 14000)}`,
-      `\n本次修改要求：${instruction} /no_think`,
-    ].join('\n');
+      `目前標題：${currentH1}`,
+      `目前欄位：${fieldMatches.join('、') || '一般輸入欄位'}`,
+      historyText ? `近期對話：\n${historyText}` : '',
+      `本次修改要求：${instruction} /no_think`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     try {
-      const callIterate = (targetModel: string, timeoutMs: number) =>
-        fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
-          method: 'POST',
-          headers: getQwenHeaders(),
-          body: JSON.stringify({
-            model: targetModel,
-            messages: [
-              { role: 'system', content: iterSystem },
-              { role: 'user', content: userMsg },
-            ],
-            temperature: 0.2,
-            max_tokens: 4000,
-          }),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-
-      let usedModel = model;
-      let resp: Response;
-      try {
-        resp = await callIterate(usedModel, usedModel === 'qwen3.8-27b' ? 35000 : 8000);
-      } catch (err: any) {
-        if (usedModel !== 'qwen3.8-27b') {
-          usedModel = 'qwen3.8-27b';
-          resp = await callIterate(usedModel, 35000);
-        } else {
-          throw err;
-        }
-      }
+      const usedModel = model === 'qwen3.8-27b' ? model : 'qwen3.8-27b';
+      const resp = await fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+        method: 'POST',
+        headers: getQwenHeaders(),
+        body: JSON.stringify({
+          model: usedModel,
+          messages: [
+            { role: 'system', content: iterSystem },
+            { role: 'user', content: userMsg },
+          ],
+          temperature: 0.1,
+          max_tokens: 700,
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
 
       if (resp.ok) {
         const json: any = await resp.json();
         let raw = String(json?.choices?.[0]?.message?.content || '').trim();
         raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-        raw = raw.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
-        const docIdx = raw.search(/<!doctype\s+html|<html/i);
-        const endIdx = raw.toLowerCase().lastIndexOf('</html>');
-        if (docIdx >= 0 && endIdx > docIdx) {
-          const cleanHtml = raw.slice(docIdx, endIdx + 7);
-          return c.json({
-            success: true,
-            html_code: cleanHtml,
-            generatedBy: usedModel,
-            reply: `已依你的指令「${instruction}」完成介面更新，請於右側確認預覽效果。`,
-          });
+        raw = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+        const fb = raw.indexOf('{');
+        const lb = raw.lastIndexOf('}');
+        if (fb >= 0 && lb > fb) {
+          const patch = JSON.parse(raw.slice(fb, lb + 1));
+          const escHtml = (s: string) =>
+            String(s || '')
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/"/g, '&quot;');
+          let nextHtml = baseHtml;
+
+          if (patch.new_title && String(patch.new_title).trim() && h1Match) {
+            nextHtml = nextHtml.replace(h1Match[0], `<h1 class="text-base font-bold text-slate-900">${escHtml(patch.new_title)}</h1>`);
+          }
+          if (patch.new_subtitle && String(patch.new_subtitle).trim()) {
+            nextHtml = nextHtml.replace(
+              /(<header[\s\S]*?<p[^>]*>)([\s\S]*?)(<\/p>)/i,
+              `$1${escHtml(patch.new_subtitle)}$3`,
+            );
+          }
+          if (patch.notice_banner && String(patch.notice_banner).trim()) {
+            const bannerHtml = `<div id="yulon-notice-banner" class="text-xs text-slate-700 bg-sky-50 border border-sky-200 rounded-xl px-4 py-2.5">${escHtml(patch.notice_banner)}</div>`;
+            if (nextHtml.includes('id="yulon-notice-banner"')) {
+              nextHtml = nextHtml.replace(/<div id="yulon-notice-banner"[\s\S]*?<\/div>/, bannerHtml);
+            } else {
+              nextHtml = nextHtml.replace(/<\/header>/i, `</header>\n    ${bannerHtml}`);
+            }
+          }
+          if (patch.new_submit_label && String(patch.new_submit_label).trim()) {
+            nextHtml = nextHtml.replace(
+              /(<button[^>]*id="run-btn"[^>]*>)([\s\S]*?)(<\/button>)/i,
+              `$1${escHtml(patch.new_submit_label)}$3`,
+            );
+          }
+          if (patch.accent === 'blue') {
+            nextHtml = nextHtml
+              .replace(/bg-\[#D5001C\]/g, 'bg-sky-600')
+              .replace(/hover:bg-\[#B00017\]/g, 'hover:bg-sky-700')
+              .replace(/#D5001C/g, '#0284c7');
+          } else if (patch.accent === 'emerald') {
+            nextHtml = nextHtml
+              .replace(/bg-\[#D5001C\]/g, 'bg-emerald-600')
+              .replace(/hover:bg-\[#B00017\]/g, 'hover:bg-emerald-700')
+              .replace(/#D5001C/g, '#059669');
+          } else if (patch.accent === 'red') {
+            nextHtml = nextHtml
+              .replace(/bg-sky-600|bg-emerald-600/g, 'bg-[#D5001C]')
+              .replace(/hover:bg-sky-700|hover:bg-emerald-700/g, 'hover:bg-[#B00017]');
+          }
+          if (Array.isArray(patch.add_fields) && patch.add_fields.length > 0) {
+            const addedHtml = patch.add_fields
+              .map((f: any, idx: number) => {
+                const fid = escHtml(f.id || `added_${Date.now()}_${idx}`);
+                const flabel = escHtml(f.label || '補充欄位');
+                const fph = escHtml(f.placeholder || '');
+                const ft = String(f.type || 'text').toLowerCase();
+                if (ft === 'textarea') {
+                  return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><textarea data-field-id="${fid}" data-field-label="${flabel}" data-field-type="textarea" rows="3" placeholder="${fph}" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:outline-none focus:border-sky-600"></textarea></div>`;
+                }
+                if (ft === 'select') {
+                  const opts = (Array.isArray(f.options) && f.options.length > 0 ? f.options : ['選項一', '選項二'])
+                    .map((o: any) => `<option value="${escHtml(o)}">${escHtml(o)}</option>`)
+                    .join('');
+                  return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><select data-field-id="${fid}" data-field-label="${flabel}" data-field-type="select" class="w-full text-xs border border-slate-300 rounded-lg p-2 bg-white">${opts}</select></div>`;
+                }
+                return `<div><label class="block text-xs font-bold text-slate-700 mb-1">${flabel}</label><input type="${ft === 'number' ? 'number' : 'text'}" data-field-id="${fid}" data-field-label="${flabel}" data-field-type="${ft === 'number' ? 'number' : 'text'}" placeholder="${fph}" class="w-full text-xs border border-slate-300 rounded-lg p-2 focus:outline-none focus:border-sky-600" /></div>`;
+              })
+              .join('\n        ');
+            if (nextHtml.includes('id="attach-file"')) {
+              nextHtml = nextHtml.replace(
+                /<div class="pt-2 border-t border-slate-100 space-y-1\.5">/,
+                `${addedHtml}\n        <div class="pt-2 border-t border-slate-100 space-y-1.5">`,
+              );
+            } else if (nextHtml.includes('id="run-btn"')) {
+              nextHtml = nextHtml.replace(/<button id="run-btn"/, `${addedHtml}\n        <button id="run-btn"`);
+            }
+          }
+
+          // Also run local preset patch if instruction matches download/char-count
+          const extraLocal = applyLocalHtmlIteration(nextHtml, instruction);
+          if (extraLocal) nextHtml = extraLocal.html;
+
+          if (nextHtml !== baseHtml) {
+            return c.json({
+              success: true,
+              html_code: nextHtml,
+              generatedBy: `${usedModel} (JSON Patch)`,
+              reply: String(patch.reply || `已依你的指令「${instruction}」完成介面調整。`),
+            });
+          }
         }
       }
     } catch {

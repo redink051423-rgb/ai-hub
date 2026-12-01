@@ -159,9 +159,6 @@ export default function AiStudioPage(): ReactElement {
   const [current, setCurrent] = useState<ArtifactRecord>(createBlankArtifact('裕隆集團總部', ''));
   const [models, setModels] = useState<string[]>([
     'qwen3.8-27b',
-    'qwen3.8-flash-medium',
-    'qwen3-coder-30b',
-    'qwen3.8-flash-high',
   ]);
   const [promptAssets, setPromptAssets] = useState<PromptAsset[]>([]);
   const [kbDocs, setKbDocs] = useState<KbDocOption[]>([]);
@@ -1182,7 +1179,7 @@ export default function AiStudioPage(): ReactElement {
                     key={previewKey}
                     title={current.title}
                     srcDoc={current.html_code}
-                    sandbox="allow-scripts allow-forms"
+                    sandbox="allow-scripts allow-forms allow-same-origin allow-downloads allow-modals allow-popups"
                     className={`bg-white rounded-lg shadow-sm border border-slate-300 h-[660px] transition-all ${
                       viewport === 'desktop' ? 'w-full' : 'w-[768px] max-w-full'
                     }`}
