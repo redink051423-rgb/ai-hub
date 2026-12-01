@@ -269,128 +269,7 @@ function ensureArtifactsTable(db: DatabaseSync) {
       db.exec(`ALTER TABLE ai_web_artifacts ADD COLUMN ${col} ${def}`);
     }
   }
-  // Ensure existing published rows have a 90-day review expiry date & default KB bindings for seeded tools
-  db.prepare("UPDATE ai_web_artifacts SET expires_at = ? WHERE status = 'published' AND (expires_at IS NULL OR expires_at = '')").run(
-    addDaysIso(90),
-  );
   db.prepare("UPDATE ai_web_artifacts SET visibility = 'public' WHERE visibility IS NULL OR visibility = ''").run();
-  db.prepare("UPDATE ai_web_artifacts SET kb_doc_ids = '[\"kb-carplus-sop\"]' WHERE id = 'cs-reply-assistant' AND (kb_doc_ids IS NULL OR kb_doc_ids = '' OR kb_doc_ids = '[]')").run();
-  db.prepare("UPDATE ai_web_artifacts SET kb_doc_ids = '[\"kb-yulon-energy-ev\"]' WHERE id = 'ev-fault-helper' AND (kb_doc_ids IS NULL OR kb_doc_ids = '' OR kb_doc_ids = '[]')").run();
-
-  const count = (db.prepare('SELECT count(*) as count FROM ai_web_artifacts').get() as { count: number }).count;
-  if (count === 0) {
-    const now = new Date().toISOString();
-    const seeds = [
-      {
-        id: 'cs-reply-assistant',
-        title: '客服客訴回覆生成器',
-        description: '依照集團服務規範與退費審查紅線，快速擬定客訴回覆信件',
-        business_unit: '格上租車',
-        model: 'qwen3.8-flash-medium',
-        system_prompt:
-          '你是裕隆集團資深客服主管，請根據以下原則撰寫繁體中文回覆：\n1. 先同理客戶情緒並致歉，語氣冷靜專業。\n2. 涉及費用爭議不可當場承諾退費，須註明「將於 2 個工作天內由專員核對帳單後回覆」。\n3. 結尾附上服務專線 0800-222-568，全文控制在 200 字以內。',
-        ui_prompt: '左右分欄排版，左側輸入客訴內容與選擇語氣，右側顯示 AI 回覆並提供一鍵複製按鈕。',
-        status: 'published',
-      },
-      {
-        id: 'ev-fault-helper',
-        title: '快充樁異常排障與工單助理',
-        description: '輸入站點代碼與異常現象，產出標準排障步驟與派工單摘要',
-        business_unit: '裕電俥電',
-        model: 'qwen3.8-flash-medium',
-        system_prompt:
-          '你是裕電俥電充電維運工程師。請根據現場回報的充電樁異常代碼與現象，輸出：\n1. 初步可能原因（最多 3 點）。\n2. 現場人員立即排查步驟。\n3. 結構化維修工單摘要（含建議備料與緊急等級）。',
-        ui_prompt: '左側輸入充電站點異常描述與狀態，右側輸出排障處方與工單文字，附一鍵複製功能。',
-        status: 'published',
-      },
-    ];
-
-    const stmt = db.prepare(`
-      INSERT INTO ai_web_artifacts (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    for (const s of seeds) {
-      const html = buildStarterArtifactHtml({
-        id: s.id,
-        title: s.title,
-        businessUnit: s.business_unit,
-        model: s.model,
-        systemPrompt: s.system_prompt,
-        uiPrompt: s.ui_prompt,
-      });
-      stmt.run(s.id, s.title, s.description, s.business_unit, s.model, s.system_prompt, s.ui_prompt, html, s.status, now, now);
-    }
-  }
-
-  // Idempotent seed for HQ pilot departments: 數位發展處、資訊暨資安處、人資處
-  const hqNow = new Date().toISOString();
-  const hqExpires = addDaysIso(90);
-  const hqSeeds = [
-    {
-      id: 'hq-digital-proposal-brief',
-      title: '跨事業體 AI 提案價值與 ROI 初評器',
-      description: '依業務場景、現行工時與預算區間，產出高階決策商業效益評估與 90 天階段性導入檢核點',
-      business_unit: '數位發展處',
-      owner_email: 'seed.digital@yulon-group.com',
-      model: 'qwen3.8-27b',
-      system_prompt:
-        '你是裕隆集團數位發展處資深 AI 產品經理，全程使用臺灣繁體中文且禁止使用 Emoji。\n請採結論先行架構，依輸入之業務場景、現行工時與預算區間輸出：\n1. 核心商業價值與預估工時節省效益。\n2. 實施前置依賴與潛在風險（資料品質、組織採用阻力）。\n3. 90 天階段性導入里程碑與明確停損標準。',
-      ui_prompt: '左側輸入提案事業體、業務痛點、現行投入工時與預估預算，右側產出高階提案初評報告並附一鍵複製按鈕。',
-    },
-    {
-      id: 'hq-infosec-review-helper',
-      title: '系統上線資安檢核與風險分級助手',
-      description: '依系統架構、資料敏感度與對外連線方式，產出資安風險等級與個資合規檢核表',
-      business_unit: '資訊暨資安處',
-      owner_email: 'seed.infosec@yulon-group.com',
-      model: 'qwen3.8-27b',
-      system_prompt:
-        '你是裕隆集團資訊暨資安處架構審查專家，全程使用臺灣繁體中文且禁止使用 Emoji。\n請根據系統架構、資料敏感度與對外連線方式輸出：\n1. 資安風險分級判定（低／中／高）與判定依據。\n2. 必補防護控制項目（身分驗證、權限隔離、傳輸加密、日誌稽核）。\n3. 個資法與集團資安紅線檢核清單。',
-      ui_prompt: '左側輸入系統名稱、部署環境、資料敏感等級與外部串接方式，右側產出資安檢核與風險建議表。',
-    },
-    {
-      id: 'hq-hr-jd-interview-kit',
-      title: '職缺 JD 優化與結構化面試題庫生成器',
-      description: '依職稱、部門需求與核心職能，產出集團雇主品牌職缺說明與行為面試評分題綱',
-      business_unit: '人資處',
-      owner_email: 'seed.hr@yulon-group.com',
-      model: 'qwen3.8-27b',
-      system_prompt:
-        '你是裕隆集團人資處資深招募與人才發展顧問，全程使用臺灣繁體中文且禁止使用 Emoji。\n請根據職稱、用人部門需求與核心職能輸出：\n1. 結構化職缺說明（核心任務、必備條件、加分條件，避免性別或年齡歧視字眼）。\n2. 三道行為面試提問與對應高分／低分觀察指標。',
-      ui_prompt: '左側輸入職缺名稱、所屬單位與核心能力要求，右側產出優化後 JD 與結構化面試題庫。',
-    },
-  ];
-
-  const hqStmt = db.prepare(`
-    INSERT OR IGNORE INTO ai_web_artifacts
-    (id, title, description, business_unit, model, system_prompt, ui_prompt, html_code, status, visibility, owner_email, expires_at, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', 'public', ?, ?, ?, ?)
-  `);
-  for (const h of hqSeeds) {
-    const html = buildStarterArtifactHtml({
-      id: h.id,
-      title: h.title,
-      businessUnit: h.business_unit,
-      model: h.model,
-      systemPrompt: h.system_prompt,
-      uiPrompt: h.ui_prompt,
-    });
-    hqStmt.run(
-      h.id,
-      h.title,
-      h.description,
-      h.business_unit,
-      h.model,
-      h.system_prompt,
-      h.ui_prompt,
-      html,
-      h.owner_email,
-      hqExpires,
-      hqNow,
-      hqNow,
-    );
-  }
 }
 
 export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiRoutes((app) => {
@@ -445,120 +324,136 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
-  // Summary statistics across all 7 applications (syncs promptCount live from NocoBase 2)
-  router.get('/ai-hub/summary', async (c) => {
-    const db = getDb();
-    let promptCount = 0;
+  async function getOfficialKnowledgeDocCount(userId?: number): Promise<number> {
     try {
-      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false');
-      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
-        promptCount = nb2Res.json.data.filter((r: any) => r.name || r.asset_code).length;
-      } else {
-        promptCount = (db.prepare('SELECT count(*) as count FROM ai_prompts').get() as { count: number }).count;
+      const accessResolver = app.container.resolve(knowledgeAccessToken);
+      const knowledge = app.container.resolve(knowledgeToken);
+      if (userId) {
+        const reader = { userId };
+        const dir = await accessResolver.forReader(reader).directory();
+        if (dir.length === 0) return 0;
+        const readable = await knowledge.readable(
+          reader,
+          dir.map((d) => ({ scope: d.scope, scopeId: d.scopeId })),
+        );
+        const outlines = await knowledge.outline(knowledge.connection(), readable);
+        return outlines.reduce((sum, sp) => sum + sp.docs.length, 0);
+      }
+      const outlines = await knowledge.outline(knowledge.connection(), [{ scope: 'default', scopeId: '' }]);
+      return outlines.reduce((sum, sp) => sum + sp.docs.length, 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  function listOfficialPrompts(db: DatabaseSync): any[] {
+    const items: any[] = [];
+    try {
+      const skillRows = db
+        .prepare(
+          `SELECT s.id, s.slug, s.name, s.description, s.updated_at, v.content
+           FROM ag_skills s
+           LEFT JOIN ag_skill_versions v ON v.skill_id = s.id AND v.version = s.current_version
+           ORDER BY s.updated_at DESC`,
+        )
+        .all() as any[];
+      for (const s of skillRows) {
+        items.push({
+          id: `skill:${s.id}`,
+          asset_code: s.slug || String(s.id),
+          name: s.name || s.slug || '未命名技能',
+          title: s.name || s.slug || '未命名技能',
+          category: '標準技能',
+          business_unit: '裕隆集團總部',
+          model_target: 'qwen3.8-27b',
+          system_prompt: s.content || s.description || '',
+          template_body: '',
+          content: s.content || s.description || '',
+          status: 'production',
+          updated_at: s.updated_at || '',
+        });
       }
     } catch {
-      promptCount = (db.prepare('SELECT count(*) as count FROM ai_prompts').get() as { count: number }).count;
+      // ag_skills may not be initialized yet
     }
-
     try {
-      const skillCount = (db.prepare('SELECT count(*) as count FROM ai_skills').get() as { count: number }).count;
-      const kbCount = (db.prepare('SELECT count(*) as count FROM ai_knowledge_bases').get() as { count: number }).count;
+      const localRows = db.prepare('SELECT * FROM ai_prompts ORDER BY usage_count DESC').all() as any[];
+      for (const r of localRows) {
+        items.push({
+          ...r,
+          title: r.name,
+          content: [r.system_prompt, r.template_body].filter(Boolean).join('\n\n'),
+        });
+      }
+    } catch {
+      // ignore if table absent
+    }
+    return items;
+  }
+
+  // Summary statistics across NocoBase 3 native tables & official knowledge/agents
+  router.get('/ai-hub/summary', async (c) => {
+    const authUser = await resolveAuthUser(c);
+    const kbCount = await getOfficialKnowledgeDocCount(authUser?.id);
+    const db = getDb();
+    try {
+      const promptList = listOfficialPrompts(db);
+      let agSkillCount = 0;
+      let agModelCount = 0;
+      try {
+        agSkillCount = (db.prepare('SELECT count(*) as count FROM ag_skills').get() as { count: number }).count;
+        agModelCount = (db.prepare('SELECT count(*) as count FROM ag_model_services').get() as { count: number }).count;
+      } catch {
+        // ignore if ag_* tables not initialized
+      }
+      const skillCount = agSkillCount + (db.prepare('SELECT count(*) as count FROM ai_skills').get() as { count: number }).count;
       const useCaseCount = (db.prepare('SELECT count(*) as count FROM ai_use_cases').get() as { count: number }).count;
-      const modelCount = (db.prepare('SELECT count(*) as count FROM ai_models').get() as { count: number }).count;
+      const modelCount = agModelCount + (db.prepare('SELECT count(*) as count FROM ai_models').get() as { count: number }).count;
       const benchmarkCount = (db.prepare('SELECT count(*) as count FROM ai_benchmarks').get() as { count: number }).count;
       const complianceCount = (db.prepare('SELECT count(*) as count FROM ai_compliance').get() as { count: number }).count;
 
       return c.json({
         data: {
-          promptCount,
+          promptCount: promptList.length,
           skillCount,
           kbCount,
           useCaseCount,
           modelCount,
           benchmarkCount,
           complianceCount,
-        }
+        },
       });
     } finally {
       db.close();
     }
   });
 
-  // 1. Prompts (Single Source of Truth: Live NocoBase 2 yulon_ai_prompts, with SQLite fallback)
-  router.get('/ai-hub/prompts', async (c) => {
-    try {
-      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false&sort[]=-id');
-      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
-        const mapped = nb2Res.json.data.map((r: any) => ({
-          id: r.asset_code || String(r.id),
-          nb2_id: r.id,
-          asset_code: r.asset_code || `prm-${r.id}`,
-          name: r.name || '未命名提示詞',
-          title: r.name || '未命名提示詞',
-          category: r.category || '',
-          business_unit: r.business_unit || '裕隆集團總部',
-          model_target: r.model_target || 'qwen3.8-27b',
-          system_prompt: r.system_prompt || '',
-          template_body: r.template_body || '',
-          content: [r.system_prompt, r.template_body].filter(Boolean).join('\n\n'),
-          variables: r.variables || '',
-          status: r.status || 'production',
-          rating: r.rating ?? 0,
-          usage_count: r.usage_count ?? 0,
-          author: r.author || '',
-          updated_at: r.updatedAt || r.updated_at_src || '',
-        }));
-        return c.json({ source: 'nocobase2-live', data: mapped });
-      }
-    } catch {
-      // Fall back to local SQLite if NocoBase 2 is offline
-    }
-
+  // 1. Prompts (NocoBase 3 native ag_skills + local ai_prompts, zero legacy seed/NB2)
+  router.get('/ai-hub/prompts', (c) => {
     const db = getDb();
     try {
-      const rows = db.prepare('SELECT * FROM ai_prompts ORDER BY usage_count DESC').all() as any[];
-      const mapped = rows.map((r) => ({
-        ...r,
-        title: r.name,
-        content: [r.system_prompt, r.template_body].filter(Boolean).join('\n\n'),
-      }));
-      return c.json({ source: 'sqlite-fallback', data: mapped });
+      const data = listOfficialPrompts(db);
+      return c.json({ source: 'nocobase3-live', data });
     } finally {
       db.close();
     }
   });
 
-  // 1b. Single Prompt Lookup by asset_code (e.g., prm-001) or NocoBase 2 ID for external systems
-  router.get('/ai-hub/prompts/:code', async (c) => {
+  // 1b. Single Prompt Lookup by ID or asset_code
+  router.get('/ai-hub/prompts/:code', (c) => {
     const code = c.req.param('code');
+    const db = getDb();
     try {
-      const nb2Res = await nb2Request('/yulon_ai_prompts:list?paginate=false');
-      if (nb2Res.ok && Array.isArray(nb2Res.json?.data)) {
-        const found = nb2Res.json.data.find(
-          (r: any) => String(r.asset_code || '') === code || String(r.id) === code,
-        );
-        if (found) {
-          return c.json({
-            source: 'nocobase2-live',
-            data: {
-              id: found.asset_code || String(found.id),
-              nb2_id: found.id,
-              name: found.name,
-              business_unit: found.business_unit,
-              model_target: found.model_target,
-              system_prompt: found.system_prompt || '',
-              template_body: found.template_body || '',
-              content: [found.system_prompt, found.template_body].filter(Boolean).join('\n\n'),
-              variables: found.variables || '',
-              status: found.status || 'production',
-            },
-          });
-        }
+      const found = listOfficialPrompts(db).find(
+        (r) => String(r.id) === code || String(r.asset_code || '') === code,
+      );
+      if (found) {
+        return c.json({ source: 'nocobase3-live', data: found });
       }
-    } catch {
-      // ignore and fall back
+      return c.json({ error: `找不到提示詞編號：${code}` }, 404);
+    } finally {
+      db.close();
     }
-    return c.json({ error: `找不到提示詞編號：${code}` }, 404);
   });
 
   // 2. Skills
@@ -3057,6 +2952,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
 
   router.get('/ai-hub/portal-data', async (c) => {
     const authUser = await resolveAuthUser(c);
+    const kbCount = await getOfficialKnowledgeDocCount(authUser?.id);
     const db = getDb();
     try {
       ensureArtifactsTable(db);
@@ -3082,10 +2978,17 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           .get(addDaysIso(14)) as { c: number }
       ).c;
 
-      const promptCount = (db.prepare('SELECT count(*) as c FROM ai_prompts').get() as { c: number }).c;
-      const skillCount = (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
-      const kbCount = (db.prepare('SELECT count(*) as c FROM ai_knowledge_bases').get() as { c: number }).c;
-      const modelCount = (db.prepare('SELECT count(*) as c FROM ai_models').get() as { c: number }).c;
+      const promptCount = listOfficialPrompts(db).length;
+      let agSkillCount = 0;
+      let agModelCount = 0;
+      try {
+        agSkillCount = (db.prepare('SELECT count(*) as c FROM ag_skills').get() as { c: number }).c;
+        agModelCount = (db.prepare('SELECT count(*) as c FROM ag_model_services').get() as { c: number }).c;
+      } catch {
+        // ignore if ag_* tables not initialized
+      }
+      const skillCount = agSkillCount + (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
+      const modelCount = agModelCount + (db.prepare('SELECT count(*) as c FROM ai_models').get() as { c: number }).c;
 
       const userKey = authUser?.email?.toLowerCase() || '__default__';
       const favRow = db.prepare('SELECT app_ids FROM ai_user_favorites WHERE user_key = ?').get(userKey) as
@@ -3312,11 +3215,14 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         },
       ];
 
+      const validAppIds = new Set([...apps.map((a) => a.id), ...privateApps.map((a) => a.id)]);
+      const cleanFavorites = favorites.filter((id) => validAppIds.has(id));
+
       return c.json({
         apps,
         privateApps,
         kpis,
-        favorites,
+        favorites: cleanFavorites,
         kpiIds,
         defaultKpiIds,
         fetchedAt: nowTime,
@@ -3396,9 +3302,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           savedFavorites = [];
         }
       }
-      promptCount = (db.prepare('SELECT count(*) as c FROM ai_prompts').get() as { c: number }).c;
+      promptCount = listOfficialPrompts(db).length;
       skillCount = (db.prepare('SELECT count(*) as c FROM ai_skills').get() as { c: number }).c;
-      kbCount = (db.prepare('SELECT count(*) as c FROM ai_knowledge_bases').get() as { c: number }).c;
+      kbCount = await getOfficialKnowledgeDocCount(authUser?.id);
     } finally {
       db.close();
     }
@@ -3406,16 +3312,12 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     let nb2WorkOrders = 0;
     let nb2Configs: any[] = [];
     try {
-      const [ordRes, cfgRes, prmRes] = await Promise.all([
+      const [ordRes, cfgRes] = await Promise.all([
         nb2Request('/yulon_ai_work_orders:list?pageSize=50'),
         nb2Request('/yulon_bu_config:list?paginate=false'),
-        nb2Request('/yulon_ai_prompts:list?paginate=false'),
       ]);
       nb2WorkOrders = (ordRes.json?.data || []).length;
       nb2Configs = cfgRes.json?.data || [];
-      if (prmRes.ok && Array.isArray(prmRes.json?.data)) {
-        promptCount = prmRes.json.data.filter((r: any) => r.name || r.asset_code).length;
-      }
     } catch {
       // keep fallback
     }
@@ -4086,53 +3988,6 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         chunk_text TEXT NOT NULL
       );
     `);
-
-    const count = (db.prepare('SELECT count(*) as c FROM ai_kb_documents').get() as { c: number }).c;
-    if (count === 0) {
-      const now = new Date().toISOString();
-      const seedDocs = [
-        {
-          id: 'kb-carplus-sop',
-          title: '格上租車客訴退費處理規範.md',
-          business_unit: '格上租車',
-          category: '客服 SOP',
-          content:
-            '第一條（情緒安撫原則）：接獲客戶反映車輛異味、清潔不佳或設備故障時，第一線專員須於 30 分鐘內致電致歉並啟動同級車輛免費更換流程。\n\n' +
-            '第二條（退費審批紅線）：客服人員嚴禁於電話中口頭承諾現金全額退費。若涉及租金折讓或退費爭議，金額 30,000 元以內由課級主管核定；超過 30,000 元須於 2 個工作天內由專員核對帳單後送交客服部長簽核。\n\n' +
-            '第三條（對外聯絡窗口）：所有正式回覆信件末尾均須附上格上租車 24 小時服務專線 0800-222-568 與案件編號。',
-        },
-        {
-          id: 'kb-yulon-energy-ev',
-          title: '裕電俥電快充樁故障碼手冊.md',
-          business_unit: '裕電俥電',
-          category: '維運手冊',
-          content:
-            '故障碼 E-402（通訊逾時異常）：常見原因為充電槍 CP 訊號線接點氧化、車端 BMS 通訊握手逾時或站點 4G 路由器瞬斷。現場處置順序：1. 先遠端重啟樁體控制板；2. 檢查槍頭插針是否積塵或鬆動；3. 若連續 3 次握手失敗，派員攜帶備用 CP 線束與通訊模組前往檢修。\n\n' +
-            '故障碼 E-510（直流模組過溫保護）：當環境溫度高於 38 度或濾網堵塞時觸發降載保護。應立即檢查風扇運轉電流並更換進氣濾網，超過 50,000 元之功率模組更換須通知維運主管（ops-dispatch@yulon-energy.com.tw）核准派工。',
-        },
-        {
-          id: 'kb-tac-risk',
-          title: '裕融企業中古車徵審風控紅線.md',
-          business_unit: '裕融企業',
-          category: '金融法遵',
-          content:
-            '第一條（聯徵查詢頻率紅線）：申請人近 3 個月內聯徵新業務查詢次數超過 4 次者，列為中高度風險件（Risk Tier B2 以上），不可自動核准，必須補附最近 6 個月完整薪轉存摺內頁或扣繳憑單。\n\n' +
-            '第二條（高金額覆核門檻）：單筆中古車融資申請金額超過 100,000 元且屬 B2 風險等級以上者，強制轉交風控審查委員會（risk-committee@tac.com.tw）進行雙人複核，並嚴禁於外部模型輸入申請人身分證字號與完整手機號碼。',
-        },
-      ];
-
-      for (const d of seedDocs) {
-        const chunks = splitTextIntoChunks(d.content, 240);
-        db.prepare(
-          'INSERT INTO ai_kb_documents (id, title, business_unit, category, content, chunk_count, owner_email, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        ).run(d.id, d.title, d.business_unit, d.category, d.content, chunks.length, 'hq-seed@yulon-group.com', now);
-        chunks.forEach((ch, idx) => {
-          db.prepare(
-            'INSERT INTO ai_kb_chunks (id, doc_id, business_unit, doc_title, chunk_index, chunk_text) VALUES (?, ?, ?, ?, ?, ?)',
-          ).run(`${d.id}-c${idx + 1}`, d.id, d.business_unit, d.title, idx + 1, ch);
-        });
-      }
-    }
   }
 
   function splitTextIntoChunks(text: string, maxLen = 260): string[] {
@@ -4221,23 +4076,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       // ignore if official knowledge service not ready
     }
 
-    const db = getDb();
-    try {
-      ensureKbTables(db);
-      const rows = (
-        user.role === 'group-admin'
-          ? db.prepare('SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents ORDER BY created_at DESC').all()
-          : db
-              .prepare("SELECT id, title, business_unit, category, chunk_count, owner_email, created_at FROM ai_kb_documents WHERE business_unit = ? OR business_unit = '裕隆集團總部' ORDER BY created_at DESC")
-              .all(user.bu)
-      ) as any[];
-      return c.json({
-        data: [...officialDocs, ...rows],
-        scope: { role: user.role, bu: user.bu, canManage: user.role !== 'member' },
-      });
-    } finally {
-      db.close();
-    }
+    return c.json({
+      data: officialDocs,
+      scope: { role: user.role, bu: user.bu, canManage: user.role !== 'member' },
+    });
   });
 
   router.post('/kb/upload', async (c) => {

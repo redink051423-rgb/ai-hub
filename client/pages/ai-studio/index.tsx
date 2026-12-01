@@ -97,33 +97,6 @@ const BUSINESS_UNITS = [
   '三義製造',
 ];
 
-const QUICK_EXAMPLES = [
-  {
-    label: '客服客訴回覆',
-    title: '客訴信件標準回覆助手',
-    systemPrompt:
-      '你是資深客服主管，請依以下規則撰寫繁體中文回覆：\n1. 先同理致歉，語氣冷靜專業。\n2. 涉及費用爭議不當場承諾退費，註明 2 個工作天內由專員核對回覆。\n3. 字數控制在 200 字以內，結尾附服務專線 0800-222-568。',
-    uiPrompt:
-      '左側提供客戶抱怨內容輸入框與語氣選擇下拉選單，右側顯示 AI 生成回覆與一鍵複製按鈕。',
-  },
-  {
-    label: '會議紀要整理',
-    title: '跨部門會議紀要與待辦萃取器',
-    systemPrompt:
-      '你是高階專案經理，請將雜亂的會議逐字稿整理成：\n1. 核心決議（條列式）。\n2. 行動項目表（負責人、交付物、截止日）。\n3. 未決風險與需主管拍板事項。',
-    uiPrompt:
-      '左側貼上會議紀錄原始文字，右側以結構化報告格式呈現整理結果並支援複製。',
-  },
-  {
-    label: '合約風險初審',
-    title: '商務合約條款風險快篩工具',
-    systemPrompt:
-      '你是法務合規顧問，請針對貼上的合約條款檢查：\n1. 違約金與賠償上限是否對我方不利。\n2. 保密義務與資料個資條款是否缺漏。\n3. 提出具體修訂建議句。',
-    uiPrompt:
-      '左側輸入合約條款與交易類型，右側分點標示風險等級與建議修訂文字。',
-  },
-];
-
 function createBlankArtifact(bu: string, ownerEmail: string, role?: string): ArtifactRecord {
   const isMember = role === 'member';
   return {
@@ -890,13 +863,16 @@ export default function AiStudioPage(): ReactElement {
                 <BookOpenIcon className="w-3.5 h-3.5 text-slate-500" />
                 <select
                   defaultValue=""
+                  disabled={promptAssets.length === 0}
                   onChange={(e) => {
                     handleImportPromptAsset(e.target.value);
                     e.target.value = '';
                   }}
-                  className="h-7 text-[11px] border border-slate-200 rounded px-2 bg-slate-50 text-slate-700"
+                  className="h-7 text-[11px] border border-slate-200 rounded px-2 bg-slate-50 text-slate-700 disabled:opacity-60"
                 >
-                  <option value="">從集團標準提示詞庫匯入...</option>
+                  <option value="">
+                    {promptAssets.length === 0 ? '目前尚無集團標準提示詞' : '從集團標準提示詞庫匯入...'}
+                  </option>
                   {promptAssets.map((p) => (
                     <option key={p.id} value={String(p.id)}>
                       {p.title || p.name || p.id}
@@ -995,27 +971,6 @@ export default function AiStudioPage(): ReactElement {
               </div>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-500 mr-1">快速套用範例：</span>
-                {QUICK_EXAMPLES.map((ex) => (
-                  <button
-                    key={ex.label}
-                    type="button"
-                    onClick={() =>
-                      setCurrent((prev) => ({
-                        ...prev,
-                        title: ex.title,
-                        system_prompt: ex.systemPrompt,
-                        ui_prompt: ex.uiPrompt,
-                      }))
-                    }
-                    className="text-[11px] px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700"
-                  >
-                    {ex.label}
-                  </button>
-                ))}
-              </div>
-
               <textarea
                 rows={4}
                 spellCheck={false}

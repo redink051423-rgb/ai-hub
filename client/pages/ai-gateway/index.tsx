@@ -30,36 +30,18 @@ interface TraceItem {
 }
 
 const TARGET_BUS = [
-  {
-    code: 'carplus',
-    name: '格上租車',
-    defaultAmount: 45000,
-    defaultText: '客戶租賃商務車三日，交車時反映車內異味並要求折讓租金與更換車輛。',
-    defaultExtra: '{"plate_no":"RDE-8821","rental_days":3}',
-  },
-  {
-    code: 'yulon-energy',
-    name: '裕電俥電',
-    defaultAmount: 28000,
-    defaultText: '台中中港快充站 2 號槍出現通訊逾時錯誤碼 E-402，無法啟動充電。',
-    defaultExtra: '{"station_id":"TXG-FAST-02","charger_kw":180}',
-  },
-  {
-    code: 'tac',
-    name: '裕融企業',
-    defaultAmount: 180000,
-    defaultText: '中古車分期申請案，客戶近期聯徵查詢次數偏高且財力證明僅附存摺封面。',
-    defaultExtra: '{"case_no":"TAC-2026-9918","risk_tier":"B2"}',
-  },
+  { code: 'carplus', name: '格上租車' },
+  { code: 'yulon-energy', name: '裕電俥電' },
+  { code: 'tac', name: '裕融企業' },
 ];
 
 export default function AiGatewayPage(): ReactElement {
   const { user, directory, ssoMode, loading: authLoading, login, logout } = useYulonAuth();
   const [sourceChannel, setSourceChannel] = useState<string>('M365 Copilot');
   const [targetBu, setTargetBu] = useState<string>('carplus');
-  const [amount, setAmount] = useState<string>('45000');
-  const [requestText, setRequestText] = useState<string>(TARGET_BUS[0].defaultText);
-  const [extraFields, setExtraFields] = useState<string>(TARGET_BUS[0].defaultExtra);
+  const [amount, setAmount] = useState<string>('');
+  const [requestText, setRequestText] = useState<string>('');
+  const [extraFields, setExtraFields] = useState<string>('');
 
   const [rightTab, setRightTab] = useState<'trace' | 'openapi' | 'mcp'>('trace');
   const [running, setRunning] = useState<boolean>(false);
@@ -106,12 +88,6 @@ export default function AiGatewayPage(): ReactElement {
 
   const handleTargetBuChange = (code: string) => {
     setTargetBu(code);
-    const preset = TARGET_BUS.find((b) => b.code === code);
-    if (preset) {
-      setAmount(String(preset.defaultAmount));
-      setRequestText(preset.defaultText);
-      setExtraFields(preset.defaultExtra);
-    }
   };
 
   const handleRunAction = async () => {
@@ -313,6 +289,7 @@ export default function AiGatewayPage(): ReactElement {
                   type="number"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
+                  placeholder="輸入金額（選填）"
                   className="h-8 text-xs font-mono"
                 />
               </div>
@@ -331,6 +308,7 @@ export default function AiGatewayPage(): ReactElement {
                 spellCheck={false}
                 value={requestText}
                 onChange={(e) => setRequestText(e.target.value)}
+                placeholder="輸入欲送出測試的自然語言請求內容..."
                 className="w-full text-xs border border-slate-200 rounded-lg p-2.5"
               />
             </div>
@@ -344,6 +322,7 @@ export default function AiGatewayPage(): ReactElement {
                 spellCheck={false}
                 value={extraFields}
                 onChange={(e) => setExtraFields(e.target.value)}
+                placeholder='{"key":"value"}'
                 className="w-full text-xs font-mono border border-slate-200 rounded-lg p-2 bg-slate-50"
               />
             </div>
