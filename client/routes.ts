@@ -4,7 +4,7 @@ import { knowledgeDefinition } from '@nocobase/app-plugin-knowledge/client/route
 import { createAppClientConfig } from '@nocobase/app-client';
 import { readAppClientRuntimeConfig } from '@nocobase/app-client/runtime';
 import { includeNotificationTemplateRoutes } from './pages/settings/notification-routes.js';
-import { Home, Sparkles, Wand2, Server, BookOpen, Bell } from 'lucide-react';
+import { Home, Wand2, BookOpen, Bell } from 'lucide-react';
 import settingsShellRoutes from './pages/settings/shell-routes.js';
 import {
   defineAppRoutes,
@@ -13,12 +13,14 @@ import {
 
 const appRoutes: AppClientRouteContribution = defineAppRoutes([
   {
+    // Every signed-in user reaches the landing page. `authz: 'skip'` takes it out of page authorization entirely, so
+    // no permission change can leave a user signed in with nowhere to land.
     authz: 'skip',
     auth: 'required',
-    componentLoader: () => import('./pages/ai-hub/index.js'),
-    name: 'ai-hub',
-    navigation: { title: '集團 AI 資產全景', icon: Sparkles },
-    path: '/ai-hub',
+    componentLoader: () => import('./pages/home/index.js'),
+    name: 'home',
+    navigation: { title: 'navigation.home', icon: Home },
+    path: '/',
   },
   {
     authz: 'skip',
@@ -29,28 +31,10 @@ const appRoutes: AppClientRouteContribution = defineAppRoutes([
     path: '/ai-studio',
   },
   {
-    authz: 'skip',
-    auth: 'required',
-    componentLoader: () => import('./pages/ai-gateway/index.js'),
-    name: 'ai-gateway',
-    navigation: { title: '企業 AI 整合閘道', icon: Server },
-    path: '/ai-gateway',
-  },
-  {
     ...knowledgeDefinition({ path: '/ai-knowledge' }),
     authz: 'skip' as const,
     navigation: { title: '集團知識庫中心', icon: BookOpen },
     breadcrumb: { title: '集團知識庫中心' },
-  },
-  {
-    // Every signed-in user reaches the landing page. `authz: 'skip'` takes it out of page authorization entirely, so
-    // no permission change can leave a user signed in with nowhere to land.
-    authz: 'skip',
-    auth: 'required',
-    componentLoader: () => import('./pages/home/index.js'),
-    name: 'home',
-    navigation: { title: 'navigation.home', icon: Home },
-    path: '/',
   },
   {
     authz: 'skip',
