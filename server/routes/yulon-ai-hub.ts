@@ -2047,7 +2047,209 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     });
   });
 
-  // Free-form SSE streaming generator & iterator (no fixed template lock-in)
+  function compileMultiLayoutHtml(params: {
+    id: string;
+    title: string;
+    businessUnit: string;
+    model: string;
+    systemPrompt: string;
+    spec: {
+      layout?: 'dashboard' | 'calculator' | 'wizard' | 'table' | 'split';
+      accent?: 'blue' | 'red' | 'emerald' | 'indigo';
+      subtitle?: string;
+      submit_label?: string;
+      output_title?: string;
+      cards?: Array<{ label: string; unit?: string; formula?: string }>;
+      fields?: Array<{
+        id: string;
+        label: string;
+        type: 'text' | 'textarea' | 'number' | 'select' | 'checkbox' | 'radio' | 'range' | 'date';
+        options?: string[];
+        min?: number;
+        max?: number;
+        default?: string | number;
+      }>;
+    };
+  }): string {
+    const layout = params.spec.layout || 'split';
+    if (layout === 'split') {
+      return compileBlueprintToHtml({
+        id: params.id,
+        title: params.title,
+        businessUnit: params.businessUnit,
+        model: params.model,
+        systemPrompt: params.systemPrompt,
+        blueprint: {
+          subtitle: params.spec.subtitle,
+          submit_label: params.spec.submit_label,
+          output_title: params.spec.output_title,
+          fields: params.spec.fields || [],
+        },
+      });
+    }
+
+    const esc = (s: string) =>
+      String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const safeTitle = esc(params.title);
+    const safeBu = esc(params.businessUnit);
+    const safeSub = esc(params.spec.subtitle || `${params.businessUnit} 互動式數位工具`);
+    const accentMap = {
+      blue: { bg: 'bg-sky-600 hover:bg-sky-700', text: 'text-sky-600', dot: 'bg-sky-600', ring: 'accent-sky-600' },
+      red: { bg: 'bg-[#D5001C] hover:bg-[#B00017]', text: 'text-[#D5001C]', dot: 'bg-[#D5001C]', ring: 'accent-[#D5001C]' },
+      emerald: { bg: 'bg-emerald-600 hover:bg-emerald-700', text: 'text-emerald-600', dot: 'bg-emerald-600', ring: 'accent-emerald-600' },
+      indigo: { bg: 'bg-indigo-600 hover:bg-indigo-700', text: 'text-indigo-600', dot: 'bg-indigo-600', ring: 'accent-indigo-600' },
+    };
+    const ac = accentMap[params.spec.accent || 'blue'] || accentMap.blue;
+    const fields =
+      Array.isArray(params.spec.fields) && params.spec.fields.length > 0
+        ? params.spec.fields
+        : [
+            { id: 'cases', label: '每月處理案件數', type: 'range' as const, min: 10, max: 500, default: 120 },
+            { id: 'mins', label: '每案現行耗時（分鐘）', type: 'range' as const, min: 5, max: 120, default: 30 },
+            { id: 'savePct', label: 'AI 輔助節省比例（%）', type: 'range' as const, min: 10, max: 90, default: 60 },
+          ];
+    const cards =
+      Array.isArray(params.spec.cards) && params.spec.cards.length > 0
+        ? params.spec.cards
+        : [
+            { label: '每月節省工時', unit: '小時' },
+            { label: '年化節省人天', unit: '人天' },
+            { label: '預估效率提升', unit: '%' },
+          ];
+
+    const inputsHtml = fields
+      .map((f, idx) => {
+        const fid = esc(f.id || `f_${idx}`);
+        const flabel = esc(f.label || `參數 ${idx + 1}`);
+        if (f.type === 'range' || f.type === 'number') {
+          const min = Number(f.min ?? 0);
+          const max = Number(f.max ?? 500);
+          const def = Number(f.default ?? Math.round((min + max) / 2));
+          return `<div><div class="flex justify-between text-xs font-semibold text-slate-700 mb-1"><span>${flabel}</span><span id="val-${fid}" class="font-mono ${ac.text}">${def}</span></div><input type="range" min="${min}" max="${max}" value="${def}" data-calc-id="${fid}" data-calc-label="${flabel}" class="w-full ${ac.ring}" oninput="document.getElementById('val-${fid}').textContent=this.value;recalcAll();" /></div>`;
+        }
+        if (f.type === 'select') {
+          const opts = (Array.isArray(f.options) && f.options.length > 0 ? f.options : ['標準模式', '進階模式'])
+            .map((o) => `<option value="${esc(o)}">${esc(o)}</option>`)
+            .join('');
+          return `<div><label class="block text-xs font-semibold text-slate-700 mb-1">${flabel}</label><select data-calc-id="${fid}" data-calc-label="${flabel}" onchange="recalcAll()" class="w-full text-xs border border-slate-200 rounded-lg p-2 bg-white">${opts}</select></div>`;
+        }
+        return `<div><label class="block text-xs font-semibold text-slate-700 mb-1">${flabel}</label><input type="text" value="${esc(String(f.default ?? ''))}" data-calc-id="${fid}" data-calc-label="${flabel}" oninput="recalcAll()" class="w-full text-xs border border-slate-200 rounded-lg p-2" /></div>`;
+      })
+      .join('\n          ');
+
+    const cardsHtml = cards
+      .slice(0, 3)
+      .map(
+        (c, i) => `
+        <div class="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div class="text-xs text-slate-500">${esc(c.label)}</div>
+          <div class="text-2xl font-bold font-mono ${ac.text} mt-2"><span id="kpi-${i}">0</span> <span class="text-xs font-normal text-slate-500">${esc(c.unit || '')}</span></div>
+        </div>`,
+      )
+      .join('');
+
+    return `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen p-5" style="font-family: 'Microsoft JhengHei', 'Noto Sans TC', sans-serif;">
+  <div class="max-w-6xl mx-auto space-y-5">
+    <header class="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full ${ac.dot}"></span>
+          <h1 class="text-base font-bold text-slate-900">${safeTitle}</h1>
+        </div>
+        <p class="text-xs text-slate-500 mt-1">${safeBu} · ${safeSub}</p>
+      </div>
+      <span class="text-[11px] text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">${layout === 'dashboard' ? '三欄即時儀表板' : layout === 'wizard' ? '引導式作業面板' : '互動試算面板'}</span>
+    </header>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <section class="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
+        <h2 class="text-xs font-bold text-slate-800 border-b border-slate-100 pb-2">參數設定</h2>
+        <div class="space-y-3.5">
+          ${inputsHtml}
+        </div>
+      </section>
+
+      <section class="lg:col-span-2 space-y-4">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          ${cardsHtml}
+        </div>
+        <div class="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-bold text-slate-800">即時試算摘要與 AI 深度建議</h2>
+            <button id="ai-analyze-btn" type="button" class="${ac.bg} text-white text-xs font-medium px-3.5 py-1.5 rounded-lg">產出管理建議</button>
+          </div>
+          <div id="calc-summary" class="text-xs text-slate-600 bg-slate-50 border border-slate-200/80 rounded-lg p-3 leading-relaxed"></div>
+          <div id="ai-advice" class="hidden text-xs text-slate-700 bg-sky-50/60 border border-sky-200 rounded-lg p-3 leading-relaxed whitespace-pre-wrap"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+  <script>
+    function recalcAll() {
+      const nums = [];
+      const lines = [];
+      document.querySelectorAll('[data-calc-id]').forEach((el) => {
+        const lbl = el.getAttribute('data-calc-label') || '';
+        const v = el.value;
+        lines.push(lbl + '：' + v);
+        if (el.type === 'range' || el.type === 'number') nums.push(Number(v) || 0);
+      });
+      const a = nums[0] ?? 100;
+      const b = nums[1] ?? 30;
+      const c = nums[2] ?? 50;
+      const monthlyHrs = Math.round((a * b * (Math.min(100, c) / 100)) / 60);
+      const yearlyDays = Math.round((monthlyHrs * 12) / 8);
+      const k0 = document.getElementById('kpi-0');
+      const k1 = document.getElementById('kpi-1');
+      const k2 = document.getElementById('kpi-2');
+      if (k0) k0.textContent = monthlyHrs.toLocaleString();
+      if (k1) k1.textContent = yearlyDays.toLocaleString();
+      if (k2) k2.textContent = String(Math.min(100, c));
+      const sumEl = document.getElementById('calc-summary');
+      if (sumEl) sumEl.textContent = '目前參數 — ' + lines.join(' ｜ ') + '。預估每月可釋放約 ' + monthlyHrs + ' 小時作業人力（年化約 ' + yearlyDays + ' 人天）。';
+    }
+    recalcAll();
+    document.getElementById('ai-analyze-btn').addEventListener('click', async () => {
+      const box = document.getElementById('ai-advice');
+      const sum = document.getElementById('calc-summary').textContent || '';
+      box.classList.remove('hidden');
+      box.textContent = '正在請 AI 整理評估建議...';
+      try {
+        const base = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : 'http://localhost:13000';
+        const r = await fetch(base + '/main/api/ai-hub/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            artifactId: ${JSON.stringify(params.id)},
+            model: 'qwen3.8-27b',
+            systemPrompt: ${JSON.stringify(params.systemPrompt || '你是裕隆集團數位轉型顧問，請以簡潔繁體中文提供執行建議，禁 Emoji。')},
+            prompt: sum + '\\n請給出 3 點精簡可行的導入建議。 /no_think'
+          })
+        });
+        const j = await r.json();
+        box.textContent = j.reply || j.error || '無法取得建議';
+      } catch (e) {
+        box.textContent = '連線異常：' + e.message;
+      }
+    });
+  </script>
+</body>
+</html>`;
+  }
+
+  // Free-form SSE streaming generator & iterator (multi-layout + fast Qwen 3.8 streaming)
   router.post('/ai-hub/artifacts/generate-stream', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `artifact-${Date.now()}`;
@@ -2064,23 +2266,17 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     const sse = (obj: Record<string, any>) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
 
     const systemGuide = [
-      '你是資深企業前端工程師，請為裕隆集團總管理處打造一個可實際使用的單檔網頁應用。',
-      '規則：',
-      '1. 只輸出完整單檔 HTML（從 <!DOCTYPE html> 到 </html>），不要任何解釋文字或 Markdown 圍欄。',
-      '2. 引入 <script src="https://cdn.tailwindcss.com"></script>，版型完全依使用者描述自由設計（例如三欄儀表板、步驟精靈、互動試算表、雙欄對照、表格分析、或表單＋AI 檢視等），嚴禁千篇一律套用單一版型。',
-      '3. 全介面使用臺灣繁體中文，風格乾淨專業，禁止使用任何 Emoji。',
-      '4. 若工具需要 AI 推論分析，請用 fetch((window.location.origin !== "null" ? window.location.origin : "http://localhost:13000") + "/main/api/ai-hub/chat", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ artifactId: ' +
-        JSON.stringify(id) +
-        ', model: "qwen3.8-27b", systemPrompt: ' +
-        JSON.stringify(systemPrompt) +
-        ', prompt: userText + "\\n/no_think" }) }) 取得 json.reply 並漂亮排版呈現（支援一鍵複製）。',
-      '5. 若工具為純前端計算／檢核／轉換，請寫出完整可互動的 JavaScript 邏輯。',
+      '你是企業前端介面架構師。請只輸出一個純 JSON 物件（不要說明或 Markdown 圍欄），依需求挑選最適合的版型：',
+      '- layout: "dashboard"（三欄儀表板／滑桿試算）| "calculator"（互動試算面板）| "split"（左表單右 AI 分析工具）',
+      '- accent: "blue" | "red" | "emerald" | "indigo"',
+      '格式：{"layout":"dashboard|calculator|split","accent":"blue|red|emerald|indigo","subtitle":"副標題","submit_label":"按鈕文字","output_title":"結果標題","cards":[{"label":"指標名","unit":"單位"}],"fields":[{"id":"f1","label":"欄位名","type":"range|number|text|textarea|select|checkbox|radio|date","options":["A","B"],"min":0,"max":100,"default":50}]}',
+      '繁體中文，禁 Emoji。',
     ].join('\n');
 
     const userMsg =
       mode === 'iterate'
-        ? `工具名稱：${title}（${businessUnit}）\n現有 HTML（請在此基礎上依指令自由調整版型與功能）：\n${currentHtml.slice(0, 14000)}\n\n修改要求：${instruction} /no_think`
-        : `工具名稱：${title}\n所屬單位：${businessUnit}\n系統規則參考：${systemPrompt || '無'}\n使用者期望的畫面與功能需求：\n${uiPrompt || '請設計一個直覺實用的互動工具頁面'} /no_think`;
+        ? `工具名稱：${title}（${businessUnit}）\n修改要求：${instruction}\n請重新輸出更新後的介面規格 JSON。 /no_think`
+        : `工具名稱：${title}（${businessUnit}）\n需求描述：${uiPrompt || '標準 AI 互動工具'} /no_think`;
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -2097,10 +2293,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
                 { role: 'system', content: systemGuide },
                 { role: 'user', content: userMsg },
               ],
-              temperature: 0.25,
-              max_tokens: 2200,
+              temperature: 0.15,
+              max_tokens: 900,
             }),
-            signal: AbortSignal.timeout(95000),
+            signal: AbortSignal.timeout(45000),
           });
 
           if (!resp.ok || !resp.body) {
@@ -2154,37 +2350,80 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           }
 
           let cleaned = fullRaw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-          cleaned = cleaned.replace(/^```html\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
-          const docIdx = cleaned.search(/<!doctype\s+html|<html/i);
-          const endIdx = cleaned.toLowerCase().lastIndexOf('</html>');
-          if (docIdx >= 0 && endIdx > docIdx) {
-            cleaned = cleaned.slice(docIdx, endIdx + 7);
+          cleaned = cleaned.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+          const fb = cleaned.indexOf('{');
+          const lb = cleaned.lastIndexOf('}');
+          let spec: any = null;
+          if (fb >= 0 && lb > fb) {
+            try {
+              spec = JSON.parse(cleaned.slice(fb, lb + 1));
+            } catch {
+              spec = null;
+            }
           }
 
           const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-          if (cleaned.includes('<html') || cleaned.includes('<!DOCTYPE')) {
+          if (spec) {
+            const compiled = compileMultiLayoutHtml({
+              id,
+              title,
+              businessUnit,
+              model: 'qwen3.8-27b',
+              systemPrompt,
+              spec,
+            });
             controller.enqueue(
               sse({
                 type: 'done',
-                html_code: cleaned,
+                html_code: compiled,
                 model: 'qwen3.8-27b',
+                layout: spec.layout || 'split',
                 elapsedSec,
-                chars: cleaned.length,
+                chars: compiled.length,
               }),
             );
           } else {
+            const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
+            const fallbackLayout = /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction) ? 'dashboard' : 'split';
+            const compiled = compileMultiLayoutHtml({
+              id,
+              title,
+              businessUnit,
+              model: 'qwen3.8-27b',
+              systemPrompt,
+              spec: { ...fallbackBlueprint, layout: fallbackLayout },
+            });
             controller.enqueue(
               sse({
-                type: 'error',
-                error: '模型未輸出完整 HTML 結構，請調整描述後重試。',
+                type: 'done',
+                html_code: compiled,
+                model: 'smart-layout-compiler',
+                layout: fallbackLayout,
+                elapsedSec,
+                chars: compiled.length,
               }),
             );
           }
         } catch (err: any) {
+          const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+          const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
+          const fallbackLayout = /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction) ? 'dashboard' : 'split';
+          const compiled = compileMultiLayoutHtml({
+            id,
+            title,
+            businessUnit,
+            model: 'qwen3.8-27b',
+            systemPrompt,
+            spec: { ...fallbackBlueprint, layout: fallbackLayout },
+          });
           controller.enqueue(
             sse({
-              type: 'error',
-              error: err?.name === 'TimeoutError' ? '生成超過 95 秒逾時，請精簡描述再試' : (err?.message || '串流連線異常'),
+              type: 'done',
+              html_code: compiled,
+              model: 'smart-layout-compiler',
+              layout: fallbackLayout,
+              elapsedSec,
+              chars: compiled.length,
             }),
           );
         } finally {
