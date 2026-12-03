@@ -1171,6 +1171,359 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     }
   });
 
+  // =========================================================================
+  // 9b. Route A: Universal Tool Records Store + Page-Aware AI Assist
+  // =========================================================================
+  function ensureToolRecordsTable(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_tool_records (
+        id TEXT PRIMARY KEY,
+        artifact_id TEXT NOT NULL,
+        business_unit TEXT NOT NULL,
+        owner_email TEXT NOT NULL,
+        owner_name TEXT DEFAULT '',
+        title TEXT DEFAULT '',
+        data_json TEXT NOT NULL DEFAULT '{}',
+        ai_output TEXT DEFAULT '',
+        status TEXT DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_tool_records_artifact
+        ON ai_tool_records(artifact_id, updated_at DESC);
+    `);
+  }
+
+  function assertArtifactAccess(
+    db: DatabaseSync,
+    artifactId: string,
+    user: OfficialHubUser,
+  ): { ok: true; artifact: any } | { ok: false; status: 403 | 404; error: string } {
+    ensureArtifactsTable(db);
+    const row = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(artifactId) as any;
+    if (!row) return { ok: false, status: 404, error: '找不到指定的工具' };
+    if (row.visibility === 'private') {
+      if (row.owner_email !== user.email && user.role !== 'group-admin') {
+        return { ok: false, status: 403, error: '此為個人私有工具，僅建立者本人可存取。' };
+      }
+      return { ok: true, artifact: row };
+    }
+    if (row.visibility === 'bu') {
+      const isBuMember = user.role === 'group-admin' || user.bu === row.business_unit;
+      if (!isBuMember) {
+        return { ok: false, status: 403, error: `此工具僅限「${row.business_unit}」同仁使用。` };
+      }
+      if (row.status !== 'published' && row.owner_email !== user.email && user.role === 'member') {
+        return { ok: false, status: 403, error: '此工具尚未完成審核發佈。' };
+      }
+      return { ok: true, artifact: row };
+    }
+    if (
+      row.status !== 'published' &&
+      row.owner_email !== user.email &&
+      user.role !== 'group-admin' &&
+      !(user.role === 'bu-reviewer' && row.business_unit === user.bu)
+    ) {
+      return { ok: false, status: 403, error: '此工具尚未完成審核發佈。' };
+    }
+    return { ok: true, artifact: row };
+  }
+
+  router.get('/ai-hub/artifacts/:id/records', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureToolRecordsTable(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      let rows: any[] = [];
+      if (access.artifact.visibility === 'private') {
+        rows =
+          user.role === 'group-admin'
+            ? db.prepare('SELECT * FROM ai_tool_records WHERE artifact_id = ? ORDER BY updated_at DESC').all(id)
+            : db
+                .prepare('SELECT * FROM ai_tool_records WHERE artifact_id = ? AND owner_email = ? ORDER BY updated_at DESC')
+                .all(id, user.email);
+      } else if (access.artifact.visibility === 'bu') {
+        rows =
+          user.role === 'group-admin'
+            ? db.prepare('SELECT * FROM ai_tool_records WHERE artifact_id = ? ORDER BY updated_at DESC').all(id)
+            : db
+                .prepare('SELECT * FROM ai_tool_records WHERE artifact_id = ? AND business_unit = ? ORDER BY updated_at DESC')
+                .all(id, user.bu);
+      } else {
+        rows =
+          user.role === 'group-admin'
+            ? db.prepare('SELECT * FROM ai_tool_records WHERE artifact_id = ? ORDER BY updated_at DESC').all(id)
+            : db
+                .prepare(
+                  'SELECT * FROM ai_tool_records WHERE artifact_id = ? AND (business_unit = ? OR owner_email = ?) ORDER BY updated_at DESC',
+                )
+                .all(id, user.bu, user.email);
+      }
+
+      const mapped = rows.map((r) => {
+        let data: Record<string, any> = {};
+        try {
+          data = JSON.parse(r.data_json || '{}');
+        } catch {
+          data = {};
+        }
+        return { ...r, data };
+      });
+      return c.json({ data: mapped });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/artifacts/:id/records', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const db = getDb();
+    try {
+      ensureToolRecordsTable(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      const now = new Date().toISOString();
+      const recId = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const dataObj = body.data && typeof body.data === 'object' ? body.data : {};
+      const dataJson = JSON.stringify(dataObj);
+      const firstVal = Object.values(dataObj).find((v) => typeof v === 'string' && v.trim()) as string | undefined;
+      const title =
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim().slice(0, 80)
+          : (firstVal || '未命名紀錄').slice(0, 80);
+      const aiOutput = typeof body.ai_output === 'string' ? body.ai_output : '';
+      const status = typeof body.status === 'string' && body.status.trim() ? body.status.trim() : 'active';
+
+      db.prepare(`
+        INSERT INTO ai_tool_records
+        (id, artifact_id, business_unit, owner_email, owner_name, title, data_json, ai_output, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(recId, id, user.bu, user.email, user.display_name, title, dataJson, aiOutput, status, now, now);
+
+      const saved = db.prepare('SELECT * FROM ai_tool_records WHERE id = ?').get(recId) as any;
+      return c.json({ data: { ...saved, data: dataObj } }, 201);
+    } finally {
+      db.close();
+    }
+  });
+
+  router.put('/ai-hub/artifacts/:id/records/:recordId', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const recordId = c.req.param('recordId');
+    const body = await c.req.json().catch(() => ({}));
+    const db = getDb();
+    try {
+      ensureToolRecordsTable(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      const existing = db
+        .prepare('SELECT * FROM ai_tool_records WHERE id = ? AND artifact_id = ?')
+        .get(recordId, id) as any;
+      if (!existing) return c.json({ error: '找不到指定的紀錄' }, 404);
+
+      const canEdit =
+        existing.owner_email === user.email ||
+        user.role === 'group-admin' ||
+        (user.role === 'bu-reviewer' && existing.business_unit === user.bu);
+      if (!canEdit) return c.json({ error: '權限不足：僅建立者本人或單位審核主管可修改此紀錄' }, 403);
+
+      const now = new Date().toISOString();
+      const dataObj = body.data && typeof body.data === 'object' ? body.data : undefined;
+      const nextDataJson = dataObj ? JSON.stringify(dataObj) : existing.data_json;
+      const nextTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 80) : existing.title;
+      const nextAiOutput = typeof body.ai_output === 'string' ? body.ai_output : existing.ai_output;
+      const nextStatus = typeof body.status === 'string' ? body.status.trim() : existing.status;
+
+      db.prepare(`
+        UPDATE ai_tool_records
+        SET title = ?, data_json = ?, ai_output = ?, status = ?, updated_at = ?
+        WHERE id = ? AND artifact_id = ?
+      `).run(nextTitle, nextDataJson, nextAiOutput, nextStatus, now, recordId, id);
+
+      const updated = db.prepare('SELECT * FROM ai_tool_records WHERE id = ?').get(recordId) as any;
+      let parsedData: Record<string, any> = {};
+      try {
+        parsedData = JSON.parse(updated.data_json || '{}');
+      } catch {
+        parsedData = {};
+      }
+      return c.json({ data: { ...updated, data: parsedData } });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.delete('/ai-hub/artifacts/:id/records/:recordId', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const recordId = c.req.param('recordId');
+    const db = getDb();
+    try {
+      ensureToolRecordsTable(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      const existing = db
+        .prepare('SELECT * FROM ai_tool_records WHERE id = ? AND artifact_id = ?')
+        .get(recordId, id) as any;
+      if (!existing) return c.json({ error: '找不到指定的紀錄' }, 404);
+
+      if (existing.owner_email !== user.email && user.role !== 'group-admin') {
+        return c.json({ error: '權限不足：僅建立者本人可刪除此紀錄' }, 403);
+      }
+      db.prepare('DELETE FROM ai_tool_records WHERE id = ? AND artifact_id = ?').run(recordId, id);
+      return c.json({ success: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/artifacts/:id/page-assist', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const task = typeof body.task === 'string' ? body.task.trim() : '';
+    if (!task) return c.json({ error: '請輸入要執行的任務說明' }, 400);
+
+    const mode: 'analyze' | 'autofill' = body.mode === 'autofill' ? 'autofill' : 'analyze';
+    const formData = body.form_data && typeof body.form_data === 'object' ? body.form_data : {};
+    const selectedRecord = body.selected_record && typeof body.selected_record === 'object' ? body.selected_record : null;
+    const recordCount = Number(body.record_count ?? 0);
+
+    let artifact: any = null;
+    const db = getDb();
+    try {
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+      artifact = access.artifact;
+    } finally {
+      db.close();
+    }
+
+    let boundKbDocIds: string[] = [];
+    try {
+      const parsed = JSON.parse(artifact.kb_doc_ids || '[]');
+      if (Array.isArray(parsed)) boundKbDocIds = parsed.map(String);
+    } catch {
+      boundKbDocIds = [];
+    }
+
+    const kbUsed: Array<{ id: string; title: string }> = [];
+    const kbBlocks: string[] = [];
+    const officialIds = boundKbDocIds.filter((x) => x.startsWith('official:')).map((x) => x.slice('official:'.length));
+    if (officialIds.length > 0 && user.id) {
+      try {
+        const knowledge = app.container.resolve(knowledgeToken);
+        for (const docId of officialIds.slice(0, 4)) {
+          try {
+            const doc = await knowledge.docs.get({ userId: user.id }, docId);
+            if (doc?.content) {
+              kbUsed.push({ id: `official:${doc.id}`, title: doc.title });
+              kbBlocks.push(`[參考文件：${doc.title}]\n${doc.content.slice(0, 4000)}`);
+            }
+          } catch {
+            // skip inaccessible doc
+          }
+        }
+      } catch {
+        // ignore if knowledge service unavailable
+      }
+    }
+
+    let parsedSpec: any = null;
+    try {
+      if (artifact.ui_spec_json) parsedSpec = JSON.parse(artifact.ui_spec_json);
+    } catch {
+      parsedSpec = null;
+    }
+    const fieldDefs = Array.isArray(parsedSpec?.fields)
+      ? parsedSpec.fields.map((f: any) => `${f.id}(${f.label}, ${f.type})`).join('、')
+      : '';
+
+    const contextLines = [
+      `工具名稱：${artifact.title}（所屬單位：${artifact.business_unit}）`,
+      artifact.description ? `工具簡介：${artifact.description}` : '',
+      fieldDefs ? `畫面欄位定義：${fieldDefs}` : '',
+      `目前紀錄總數：${recordCount} 筆`,
+      `目前畫面表單內容：${JSON.stringify(formData).slice(0, 4000)}`,
+      selectedRecord ? `目前選中紀錄：${JSON.stringify(selectedRecord).slice(0, 2000)}` : '',
+      kbBlocks.length > 0 ? `掛載知識庫內容：\n${kbBlocks.join('\n\n')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const baseRules = artifact.system_prompt
+      ? `${artifact.system_prompt}\n\n`
+      : '你是裕隆集團企業助理，請以精確、專業的臺灣繁體中文協助處理當前頁面任務，禁止使用 Emoji。\n\n';
+
+    const systemContent =
+      mode === 'autofill'
+        ? `${baseRules}請根據使用者目前頁面內容與掛載文件，建議可填入或補全的欄位值。只輸出一個純 JSON 物件（不要 Markdown 圍欄）：{"reply":"簡短說明建議原因","suggested_fields":{"欄位id":"建議內容"}}。欄位 id 必須來自上方「畫面欄位定義」。`
+        : `${baseRules}請直接依據下方提供的「當前頁面資料與參考文件」回答或執行使用者任務，內容條理分明，避免空話。`;
+
+    try {
+      const resp = await fetch('http://devAI.yulon-group.com:4000/v1/chat/completions', {
+        method: 'POST',
+        headers: getQwenHeaders(),
+        body: JSON.stringify({
+          model: artifact.model || 'qwen3.8-27b',
+          reasoning_effort: 'low',
+          messages: [
+            { role: 'system', content: systemContent },
+            { role: 'user', content: `${contextLines}\n\n使用者任務：${task} /no_think` },
+          ],
+          temperature: 0.2,
+          max_tokens: 1200,
+        }),
+        signal: AbortSignal.timeout(45000),
+      });
+
+      if (!resp.ok) {
+        return c.json({ error: '模型服務暫時忙碌，請稍後再試。' }, 502);
+      }
+      const j = (await resp.json()) as any;
+      const raw = String(j?.choices?.[0]?.message?.content || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+
+      if (mode === 'autofill') {
+        const cleaned = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
+        const fb = cleaned.indexOf('{');
+        const lb = cleaned.lastIndexOf('}');
+        if (fb >= 0 && lb > fb) {
+          try {
+            const parsed = JSON.parse(cleaned.slice(fb, lb + 1));
+            return c.json({
+              reply: String(parsed.reply || '已根據頁面內容產生欄位建議。'),
+              suggested_fields: parsed.suggested_fields && typeof parsed.suggested_fields === 'object' ? parsed.suggested_fields : null,
+              kb_used: kbUsed,
+            });
+          } catch {
+            // fall through to plain text
+          }
+        }
+      }
+
+      return c.json({ reply: raw || '已完成分析，目前無額外建議。', suggested_fields: null, kb_used: kbUsed });
+    } catch {
+      return c.json({ error: '連線至模型服務逾時，請稍後再試。' }, 504);
+    }
+  });
+
   function compileBlueprintToHtml(params: {
     id: string;
     title: string;

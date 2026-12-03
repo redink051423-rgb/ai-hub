@@ -984,7 +984,7 @@ export default function AiStudioPage(): ReactElement {
 
                 {chatHistory.length === 0 ? (
                   <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-3 text-[11px] text-slate-600 leading-relaxed">
-                    直接用自然語言描述工具用途、輸入欄位或互動方式（例如分析上傳的 Excel／PDF 報表、多條件檢核清單、試算表或部門問答助手），送出後右側將即時建置可操作介面。
+                    直接用自然語言描述工具用途、輸入欄位或檢核方式，右側將即時建置可操作介面；開啟工具後會自動具備紀錄列表、CSV 匯出與本頁 AI 助理功能。
                   </div>
                 ) : (
                   <div className="max-h-48 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 text-[11px]">
