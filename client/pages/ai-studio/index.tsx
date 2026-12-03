@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, type ChangeEvent, type ReactElement } from 'react';
+import { Link } from 'react-router';
 import { PageContainer } from '#components/page-container';
 import { PageHeader } from '#components/page-header';
 import { Button } from '#components/ui/button';
@@ -6,7 +7,6 @@ import { Badge } from '#components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '#components/ui/card';
 import { Input } from '#components/ui/input';
 import {
-  YulonAuthHeaderControls,
   YulonLoginGate,
   useYulonAuth,
   type YulonAuthUser,
@@ -31,6 +31,8 @@ import {
   UploadIcon,
   RotateCcwIcon,
   MessageSquareTextIcon,
+  ShieldCheckIcon,
+  XIcon,
 } from 'lucide-react';
 
 interface ArtifactRecord {
@@ -148,6 +150,7 @@ export default function AiStudioPage(): ReactElement {
   const [iterating, setIterating] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [reviewConfirmOpen, setReviewConfirmOpen] = useState<boolean>(false);
   const [reviewing, setReviewing] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [previousHtml, setPreviousHtml] = useState<string>('');
@@ -296,7 +299,7 @@ export default function AiStudioPage(): ReactElement {
       }),
     });
     if (!res.ok || !res.body) {
-      throw new Error(`HTTP ${res.status}`);
+      throw new Error('生成服務暫時忙碌，請稍後再試。');
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -503,24 +506,24 @@ export default function AiStudioPage(): ReactElement {
           type: 'success',
           text:
             saved.visibility === 'private'
-              ? `已儲存至個人私有（已掛載 ${kbCount} 份知識庫），無須審核即可從首頁「我的私有」開啟使用。`
+              ? `已儲存至個人私有（已掛載 ${kbCount} 份知識庫），可於首頁「我的私有」開啟。`
               : `已儲存工具草稿（已掛載 ${kbCount} 份知識庫）。`,
           showHomeLink: saved.visibility === 'private',
         });
       }
     } catch (e: any) {
-      setFeedback({ type: 'error', text: '儲存失敗：' + (e.message || '未知錯誤') });
+      setFeedback({ type: 'error', text: '儲存失敗：' + (e.message || '請稍後再試') });
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSubmitReview = async () => {
-    const scopeLabel = current.visibility === 'bu' ? `所屬單位（${current.business_unit}）` : '全集團首頁';
-    const confirmed = window.confirm(
-      `確定要將「${current.title}」送審並分享至${scopeLabel}嗎？請先確認內容未包含機敏個資或內部金鑰。`,
-    );
-    if (!confirmed) return;
+  const handleSubmitReview = () => {
+    setReviewConfirmOpen(true);
+  };
+
+  const executeSubmitReview = async () => {
+    setReviewConfirmOpen(false);
     setSubmitting(true);
     try {
       const saved = await saveToDb(current);
@@ -536,13 +539,13 @@ export default function AiStudioPage(): ReactElement {
         setArtifacts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
         setFeedback({
           type: 'success',
-          text: '已通過敏感詞與個資初檢，送交審核窗口核准。',
+          text: '已送交單位審核，核准後將出現在首頁。',
         });
       } else {
         setFeedback({ type: 'error', text: json.error || '提交審核失敗' });
       }
     } catch (e: any) {
-      setFeedback({ type: 'error', text: '提交失敗：' + (e.message || '未知錯誤') });
+      setFeedback({ type: 'error', text: '提交失敗：' + (e.message || '請稍後再試') });
     } finally {
       setSubmitting(false);
     }
@@ -605,7 +608,7 @@ export default function AiStudioPage(): ReactElement {
     }
   };
 
-  const publishedUrl = `${window.location.origin}/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`;
+  const publishedUrl = `${window.location.origin}/main/tools/${encodeURIComponent(current.id)}`;
   const canApprove = activeUser?.role === 'bu-reviewer' || activeUser?.role === 'group-admin';
   const isPrivateTool = current.visibility === 'private' || current.status === 'private_ready';
   const selectedKbIds = parseKbIds(current.kb_doc_ids);
@@ -624,7 +627,7 @@ export default function AiStudioPage(): ReactElement {
     <PageContainer className="max-w-none px-4 py-4 space-y-4">
       <PageHeader
         title="AI 工具建置中心"
-        description="結合標準提示詞、知識庫依據與自然語言描述建置互動工具，支援個人私有即用或送審上架集團市集。"
+        description="結合標準技能、知識庫依據與自然語言描述建置互動工具，支援個人私有與單位或全集團分享。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {activeUser && (
@@ -641,9 +644,9 @@ export default function AiStudioPage(): ReactElement {
                     }
                   }}
                   disabled={loadingList}
-                  className="h-8 text-xs border border-slate-200 rounded-md px-2.5 bg-white text-slate-700 max-w-[240px]"
+                  className="h-8 text-xs border border-slate-200 rounded-md px-2.5 bg-white text-slate-700 max-w-[220px]"
                 >
-                  <option value="__new__">＋ 建立新工具（目前草稿）</option>
+                  <option value="__new__">＋ 建立新工具</option>
                   {artifacts.filter((a) => a.owner_email === activeUser.email).length > 0 && (
                     <optgroup label="我建立的工具">
                       {artifacts
@@ -668,34 +671,36 @@ export default function AiStudioPage(): ReactElement {
                   )}
                 </select>
                 {artifacts.some((a) => a.id === current.id) && (
-                  <Button
-                    variant="outline"
-                    size="sm"
+                  <button
+                    type="button"
                     onClick={() => void handleDelete(current.id)}
                     title="刪除此工具"
+                    className="p-1.5 rounded-md text-slate-400 hover:text-[#D5001C] hover:bg-slate-100 transition-colors"
                   >
-                    <Trash2Icon className="w-3.5 h-3.5 text-slate-500" />
-                  </Button>
+                    <Trash2Icon className="w-4 h-4" />
+                  </button>
                 )}
-                <Button variant="outline" size="sm" onClick={handleNewArtifact}>
-                  <PlusIcon className="w-4 h-4 mr-1" />
-                  新增
-                </Button>
+                <button
+                  type="button"
+                  onClick={handleNewArtifact}
+                  title="新增空白草稿"
+                  className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+                >
+                  <PlusIcon className="w-4 h-4" />
+                </button>
                 {isPrivateTool ? (
                   <>
                     <Button variant="outline" size="sm" onClick={handleSaveDraft} disabled={saving}>
                       <SaveIcon className="w-4 h-4 mr-1" />
                       {saving ? '儲存中...' : '儲存至我的私有'}
                     </Button>
-                    <a
-                      href={`/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`}
-                      target="_blank"
-                      rel="noreferrer"
+                    <Link
+                      to={`/tools/${encodeURIComponent(current.id)}`}
                       className="inline-flex items-center justify-center rounded-md text-xs font-medium bg-[#D5001C] hover:bg-[#B00017] h-8 px-3 text-white"
                     >
                       <ExternalLinkIcon className="w-3.5 h-3.5 mr-1" />
                       開啟私有工具
-                    </a>
+                    </Link>
                   </>
                 ) : (
                   <>
@@ -743,22 +748,19 @@ export default function AiStudioPage(): ReactElement {
                           {copiedUrl ? <CheckIcon className="w-4 h-4 mr-1 text-emerald-600" /> : <CopyIcon className="w-4 h-4 mr-1" />}
                           {copiedUrl ? '已複製' : '複製連結'}
                         </Button>
-                        <a
-                          href={`/main/api/ai-hub/artifacts/${encodeURIComponent(current.id)}/render`}
-                          target="_blank"
-                          rel="noreferrer"
+                        <Link
+                          to={`/tools/${encodeURIComponent(current.id)}`}
                           className="inline-flex items-center justify-center rounded-md text-xs font-medium bg-[#D5001C] hover:bg-[#B00017] h-8 px-3 text-white"
                         >
                           <ExternalLinkIcon className="w-3.5 h-3.5 mr-1" />
                           開啟工具
-                        </a>
+                        </Link>
                       </>
                     )}
                   </>
                 )}
               </>
             )}
-            <YulonAuthHeaderControls user={activeUser} onLogout={logout} />
           </div>
         }
       />
@@ -811,7 +813,7 @@ export default function AiStudioPage(): ReactElement {
                 }}
                 className="text-[11px] text-slate-500 hover:text-slate-900 underline"
               >
-                {showAdvanced ? '收合進階設定' : 'AI 規則與進階設定'}
+                {showAdvanced ? '收合進階設定' : '回答規則與進階設定'}
               </button>
             </CardHeader>
             <CardContent className="p-4 space-y-3">
@@ -920,7 +922,7 @@ export default function AiStudioPage(): ReactElement {
                   className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700"
                 >
                   <UploadIcon className="w-3.5 h-3.5" />
-                  上傳 HTML 檔案
+                  匯入自訂網頁檔
                 </button>
               </div>
             </CardHeader>
@@ -1037,7 +1039,7 @@ export default function AiStudioPage(): ReactElement {
             <Card>
               <CardHeader className="py-3 px-4 border-b border-slate-100 flex flex-row items-center justify-between">
                 <CardTitle className="text-sm font-bold text-slate-900">
-                  AI 規則與進階設定
+                  回答規則與進階設定
                 </CardTitle>
                 <div className="inline-flex items-center gap-1.5">
                   <BookOpenIcon className="w-3.5 h-3.5 text-slate-500" />
@@ -1063,7 +1065,7 @@ export default function AiStudioPage(): ReactElement {
               </CardHeader>
               <CardContent className="p-4 space-y-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">系統提示詞（System Prompt）</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">AI 回答規則</label>
                   <textarea
                     rows={4}
                     spellCheck={false}
@@ -1151,7 +1153,7 @@ export default function AiStudioPage(): ReactElement {
                     }`}
                   >
                     <Code2Icon className="w-3.5 h-3.5" />
-                    進階程式碼
+                    檢視原始碼
                   </button>
                 )}
                 <Badge variant={current.status === 'published' ? 'default' : 'secondary'} className="text-[11px]">
@@ -1210,7 +1212,7 @@ export default function AiStudioPage(): ReactElement {
               </div>
             </div>
 
-            <div className="relative bg-slate-200/70 min-h-[680px] flex justify-center p-3">
+            <div className="relative bg-slate-50/70 min-h-[680px] flex justify-center p-2">
               {(generating || iterating) && streamStatus && (
                 <div className="absolute inset-x-6 top-6 z-10 rounded-xl bg-slate-900/90 text-white px-4 py-2.5 text-xs flex items-center justify-between shadow-lg">
                   <span>{streamStatus}</span>
@@ -1232,7 +1234,7 @@ export default function AiStudioPage(): ReactElement {
                   <div className="flex flex-col items-center justify-center text-center p-8 text-slate-500 space-y-2">
                     <p className="text-sm font-semibold text-slate-700">尚未生成工具介面</p>
                     <p className="text-xs max-w-sm">
-                      請在左側填寫指令規則與畫面需求，再點擊「以自然語言生成 / 更新介面」即可於此即時預覽。
+                      在左側對話框描述您想建立的工具用途與欄位需求，送出後即可於此即時預覽與測試。
                     </p>
                   </div>
                 )
@@ -1248,6 +1250,67 @@ export default function AiStudioPage(): ReactElement {
           </Card>
         </div>
       </div>
+      {reviewConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheckIcon className="w-4 h-4 text-[#D5001C]" />
+                <h3 className="text-sm font-bold text-slate-900">送審與分享確認</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewConfirmOpen(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <XIcon className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-3 space-y-2">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">工具名稱</span>
+                  <span className="font-semibold text-slate-900 text-right">{current.title}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">分享對象</span>
+                  <span className="font-semibold text-slate-900 text-right">
+                    {current.visibility === 'bu'
+                      ? `僅限 ${activeUser.role === 'group-admin' ? current.business_unit : activeUser.bu}`
+                      : '全集團共享'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">掛載知識庫</span>
+                  <span className="text-slate-900 text-right">
+                    {selectedKbIds.length === 0
+                      ? '未掛載'
+                      : kbDocs
+                          .filter((d) => selectedKbIds.includes(d.id))
+                          .map((d) => d.title)
+                          .join('、') || `${selectedKbIds.length} 份文件`}
+                  </span>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                送審後系統將自動檢查並攔截機敏個資與憑證；經主管核准後，此工具將顯示於對應範圍的首頁。
+              </p>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setReviewConfirmOpen(false)}>
+                返回調整
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => void executeSubmitReview()}
+                className="bg-[#D5001C] hover:bg-[#B00017] text-white"
+              >
+                確認送審
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
       </>
       )}
     </PageContainer>

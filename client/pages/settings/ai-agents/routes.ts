@@ -5,7 +5,7 @@ import {
   skillsRoute,
   usageRoute,
 } from '@nocobase/app-plugin-agents/client/routes';
-import { BarChart3, BookOpenText, Bot, Cpu, Server, Sparkles } from 'lucide-react';
+import { BarChart3, BookOpenText, Bot, Cpu } from 'lucide-react';
 
 /**
  * Mount only the 4 enterprise-approved AI Agent administration surfaces under System Settings -> AI:
@@ -43,7 +43,7 @@ export default defineAppRoutes([
     parent: 'settingsAi',
     navigation: {
       title: 'Skills 管理',
-      description: '維護可供 Agent 調用的集團標準技能與提示詞資產',
+      description: '維護可供 Agent 使用的集團標準技能與提示詞資產',
       icon: BookOpenText,
       order: 30,
     },
@@ -59,35 +59,5 @@ export default defineAppRoutes([
       order: 40,
     },
     breadcrumb: { title: '用量查看' },
-  },
-  {
-    name: 'settings-ai-hub',
-    path: '/ai-hub',
-    parent: 'settingsAi',
-    auth: 'required',
-    authz: 'skip',
-    componentLoader: () => import('../../ai-hub/index.js'),
-    navigation: {
-      title: 'AI 資產治理總覽',
-      description: '檢視跨事業體提示詞、技能、合規審查與 ROI 專案清冊',
-      icon: Sparkles,
-      order: 50,
-    },
-    breadcrumb: { title: 'AI 資產治理總覽' },
-  },
-  {
-    name: 'settings-ai-gateway',
-    path: '/ai-gateway',
-    parent: 'settingsAi',
-    auth: 'required',
-    authz: 'skip',
-    componentLoader: () => import('../../ai-gateway/index.js'),
-    navigation: {
-      title: '企業 AI 整合閘道',
-      description: '管理外部 AI 入口串接、OpenAPI／MCP 規格與派工測試',
-      icon: Server,
-      order: 60,
-    },
-    breadcrumb: { title: '企業 AI 整合閘道' },
   },
 ]);

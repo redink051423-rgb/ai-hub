@@ -833,10 +833,25 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       const row = db.prepare('SELECT * FROM ai_web_artifacts WHERE id = ?').get(id) as any;
       if (!row) return c.json({ error: '找不到指定的 AI 工具' }, 404);
       if (row.visibility === 'private' && row.owner_email !== user.email && user.role !== 'group-admin') {
-        return c.json({ error: '越權攔截：此為其他同仁的個人私有工具' }, 403);
+        return c.json({ error: '此為個人私有工具，僅建立者本人可開啟。' }, 403);
       }
-      if (row.visibility !== 'private' && user.role !== 'group-admin' && row.business_unit !== user.bu && row.business_unit !== '裕隆集團總部') {
-        return c.json({ error: `越權攔截：${user.bu} 帳號無法檢視 ${row.business_unit} 的工具資料` }, 403);
+      if (row.visibility === 'bu') {
+        const isBuMember = user.role === 'group-admin' || user.bu === row.business_unit;
+        if (!isBuMember) {
+          return c.json({ error: `此工具僅限「${row.business_unit}」同仁使用。` }, 403);
+        }
+        if (row.status !== 'published' && row.owner_email !== user.email && user.role === 'member') {
+          return c.json({ error: '此工具尚未完成審核發佈。' }, 403);
+        }
+      }
+      if (
+        (row.visibility === 'group' || row.visibility === 'public' || !row.visibility) &&
+        row.status !== 'published' &&
+        row.owner_email !== user.email &&
+        user.role !== 'group-admin' &&
+        !(user.role === 'bu-reviewer' && row.business_unit === user.bu)
+      ) {
+        return c.json({ error: '此工具尚未完成審核發佈。' }, 403);
       }
       return c.json({ data: row });
     } finally {
@@ -3351,9 +3366,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
             group,
             visibility: a.visibility === 'bu' ? 'bu' : 'group',
             author: resolveAuthorDisplay(db, a.owner_email, bu),
-            desc: a.description || '已通過審核發佈之部門專屬 AI 互動工具。',
-            url: `/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
-            external: true,
+            desc: a.description || '部門共用互動工具。',
+            url: `/tools/${encodeURIComponent(a.id)}`,
+            external: false,
             iconKey,
             colorTone,
           };
@@ -3364,11 +3379,11 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           bu: '裕隆集團總部',
           group: '公用',
           author: '集團 AI 治理團隊',
-          desc: '以自然語言或上傳 HTML 快速建立部門專屬工具，支援個人私有與送審上架。',
+          desc: '以自然語言描述需求並建置部門工具，支援個人私有與單位分享。',
           url: '/ai-studio',
           external: false,
           iconKey: 'sparkles',
-          colorTone: 'blue',
+          colorTone: 'red',
         },
         {
           id: 'group-ai-knowledge-rag',
@@ -3376,11 +3391,11 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           bu: '裕隆集團總部',
           group: '公用',
           author: '集團 AI 治理團隊',
-          desc: '集中檢索各事業體標準規範與作業手冊，提供附來源依據之精準問答。',
+          desc: '檢索各單位規章與作業手冊，提供附來源依據之問答。',
           url: '/ai-knowledge',
           external: false,
           iconKey: 'book',
-          colorTone: 'indigo',
+          colorTone: 'slate',
         },
       ];
 
@@ -3391,10 +3406,11 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: a.title,
           bu,
           group: '我的私有',
+          visibility: 'private',
           author: resolveAuthorDisplay(db, a.owner_email, bu),
-          desc: a.description || '個人專用 AI 工具，僅建立者本人可開啟使用。',
-          url: `/main/api/ai-hub/artifacts/${encodeURIComponent(a.id)}/render`,
-          external: true,
+          desc: a.description || '個人專用工具，僅建立者本人可開啟。',
+          url: `/tools/${encodeURIComponent(a.id)}`,
+          external: false,
           iconKey: 'lock',
           colorTone: 'slate',
         };
@@ -3413,9 +3429,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '已發佈共享應用',
           value: String(apps.length),
           unit: '項',
-          delta: '全集團可取用',
-          tone: 'blue',
-          subtitle: '含總管理處與跨事業體',
+          delta: '',
+          tone: 'slate',
+          subtitle: '目前權限內可開啟工具',
           updatedAt: nowStamp,
         },
         {
@@ -3423,29 +3439,29 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '待審核工具案件',
           value: String(pendingReviewCount),
           unit: '件',
-          delta: pendingReviewCount === 0 ? '目前無積壓' : '待主管核准',
-          tone: pendingReviewCount > 0 ? 'amber' : 'emerald',
-          subtitle: '公開發佈送審佇列',
+          delta: '',
+          tone: pendingReviewCount > 0 ? 'amber' : 'slate',
+          subtitle: '等待主管核准之公開申請',
           updatedAt: nowStamp,
         },
         {
           id: 'kpi-expiring-soon',
-          title: '14 天內到期覆核',
+          title: '近期到期覆核',
           value: String(expiringSoonCount),
           unit: '件',
-          delta: expiringSoonCount === 0 ? '合規正常' : '需週期覆核',
-          tone: expiringSoonCount > 0 ? 'rose' : 'emerald',
-          subtitle: '90 天週期治理檢核',
+          delta: '',
+          tone: expiringSoonCount > 0 ? 'rose' : 'slate',
+          subtitle: '14 天內須完成週期覆核',
           updatedAt: nowStamp,
         },
         {
           id: 'kpi-kb-docs',
-          title: '已掛載知識文件',
+          title: '知識庫文件',
           value: String(kbCount),
           unit: '份',
-          delta: '跨處室共享檢索',
-          tone: 'indigo',
-          subtitle: '標準規章與作業手冊',
+          delta: '',
+          tone: 'slate',
+          subtitle: '集團知識庫中心可用文件',
           updatedAt: nowStamp,
         },
         {
@@ -3453,9 +3469,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '數位發展處工具',
           value: String(digitalCount),
           unit: '項',
-          delta: '試點處室上線',
-          tone: 'sky',
-          subtitle: '提案與轉型效益工具',
+          delta: '',
+          tone: 'slate',
+          subtitle: '提案評估與流程自動化',
           updatedAt: nowStamp,
         },
         {
@@ -3463,9 +3479,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '資訊暨資安處工具',
           value: String(infosecCount),
           unit: '項',
-          delta: '合規把關',
-          tone: 'rose',
-          subtitle: '資安檢核與風險分級',
+          delta: '',
+          tone: 'slate',
+          subtitle: '架構審查與風險分級',
           updatedAt: nowStamp,
         },
         {
@@ -3473,9 +3489,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '人資處工具',
           value: String(hrCount),
           unit: '項',
-          delta: '人才招募支援',
-          tone: 'emerald',
-          subtitle: '職缺設計與面談題庫',
+          delta: '',
+          tone: 'slate',
+          subtitle: '招募與人才管理支援',
           updatedAt: nowStamp,
         },
         {
@@ -3483,19 +3499,19 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '跨事業體應用',
           value: String(crossCount),
           unit: '項',
-          delta: '子公司共享',
-          tone: 'amber',
-          subtitle: '格上、裕電、裕融、裕日車',
+          delta: '',
+          tone: 'slate',
+          subtitle: '各事業體共享工具',
           updatedAt: nowStamp,
         },
         {
           id: 'kpi-prompts',
-          title: '標準提示詞資產',
+          title: '標準技能與指令',
           value: String(promptCount),
           unit: '則',
-          delta: '可一鍵匯入',
-          tone: 'blue',
-          subtitle: '總部核定指令範本',
+          delta: '',
+          tone: 'slate',
+          subtitle: '可匯入之標準化範本',
           updatedAt: nowStamp,
         },
         {
@@ -3503,9 +3519,9 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '企業技能庫',
           value: String(skillCount),
           unit: '項',
-          delta: '標準化能力模組',
-          tone: 'indigo',
-          subtitle: '可複用工作流程元件',
+          delta: '',
+          tone: 'slate',
+          subtitle: '已註冊能力模組',
           updatedAt: nowStamp,
         },
         {
@@ -3513,19 +3529,19 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           title: '個人私有工具',
           value: String(privateApps.length),
           unit: '項',
-          delta: '免審核即用',
+          delta: '',
           tone: 'slate',
           subtitle: '僅建立者本人可見',
           updatedAt: nowStamp,
         },
         {
           id: 'kpi-models',
-          title: '集團算力模型',
+          title: '可用模型服務',
           value: String(modelCount),
           unit: '個',
-          delta: '內網安全託管',
-          tone: 'emerald',
-          subtitle: '統一閘道調度',
+          delta: '',
+          tone: 'slate',
+          subtitle: '已啟用之推論端點',
           updatedAt: nowStamp,
         },
       ];

@@ -31,6 +31,13 @@ const appRoutes: AppClientRouteContribution = defineAppRoutes([
     path: '/ai-studio',
   },
   {
+    authz: 'skip',
+    auth: 'required',
+    componentLoader: () => import('./pages/tools/view.js'),
+    name: 'tool-view',
+    path: '/tools/:id',
+  },
+  {
     ...knowledgeDefinition({ path: '/ai-knowledge' }),
     authz: 'skip' as const,
     navigation: { title: '集團知識庫中心', icon: BookOpen },

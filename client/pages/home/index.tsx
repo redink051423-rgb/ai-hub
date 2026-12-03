@@ -63,63 +63,48 @@ interface PortalData {
   } | null;
 }
 
-const GROUP_META: Record<string, { desc: string; dotColor: string }> = {
+const GROUP_META: Record<string, { desc: string }> = {
   公用: {
-    desc: '跨單位皆可使用的共通 AI 與數位協作工具',
-    dotColor: 'text-sky-500',
+    desc: '跨單位皆可使用的共通協作工具',
   },
   數位發展處: {
-    desc: '提案價值評估、流程自動化與轉型試點工具',
-    dotColor: 'text-blue-500',
+    desc: '提案價值評估與流程自動化工具',
   },
   資訊暨資安處: {
     desc: '系統架構審查、風險分級與個資合規檢核工具',
-    dotColor: 'text-rose-500',
   },
   人資處: {
     desc: '招募職缺設計、面談題庫與規章問答工具',
-    dotColor: 'text-emerald-500',
   },
   跨事業體: {
-    desc: '各子公司共享之標準化業務與客服協作應用',
-    dotColor: 'text-amber-500',
+    desc: '各事業體共享之標準化業務與客服協作工具',
   },
   我的私有: {
     desc: '僅建立者本人可見之個人專屬工具',
-    dotColor: 'text-slate-500',
   },
 };
 
 const GROUP_ORDER = ['公用', '數位發展處', '資訊暨資安處', '人資處', '跨事業體'];
 
 const ICON_BG: Record<string, string> = {
-  blue: 'bg-gradient-to-br from-sky-400 to-blue-600 text-white',
-  sky: 'bg-gradient-to-br from-cyan-400 to-sky-600 text-white',
-  indigo: 'bg-gradient-to-br from-indigo-400 to-violet-600 text-white',
-  emerald: 'bg-gradient-to-br from-emerald-400 to-teal-600 text-white',
-  rose: 'bg-gradient-to-br from-rose-400 to-red-600 text-white',
-  amber: 'bg-gradient-to-br from-amber-400 to-orange-600 text-white',
-  slate: 'bg-gradient-to-br from-slate-500 to-slate-700 text-white',
+  red: 'bg-rose-50 text-[#D5001C]',
+  rose: 'bg-rose-50 text-[#D5001C]',
+  blue: 'bg-slate-100 text-slate-700',
+  sky: 'bg-slate-100 text-slate-700',
+  indigo: 'bg-slate-100 text-slate-700',
+  emerald: 'bg-slate-100 text-slate-700',
+  amber: 'bg-slate-100 text-slate-700',
+  slate: 'bg-slate-100 text-slate-700',
 };
 
 const KPI_NUM_COLOR: Record<string, string> = {
-  blue: 'text-sky-600',
-  sky: 'text-sky-600',
-  indigo: 'text-indigo-600',
-  emerald: 'text-emerald-600',
-  rose: 'text-rose-600',
-  amber: 'text-amber-600',
-  slate: 'text-slate-700',
-};
-
-const KPI_BADGE_COLOR: Record<string, string> = {
-  blue: 'bg-sky-50 text-sky-700',
-  sky: 'bg-sky-50 text-sky-700',
-  indigo: 'bg-indigo-50 text-indigo-700',
-  emerald: 'bg-emerald-50 text-emerald-700',
-  rose: 'bg-rose-50 text-rose-700',
-  amber: 'bg-amber-50 text-amber-700',
-  slate: 'bg-slate-100 text-slate-600',
+  rose: 'text-[#D5001C]',
+  amber: 'text-amber-700',
+  slate: 'text-slate-900',
+  blue: 'text-slate-900',
+  sky: 'text-slate-900',
+  indigo: 'text-slate-900',
+  emerald: 'text-slate-900',
 };
 
 function renderAppIcon(iconKey: string, sizeClass = 'w-5 h-5'): ReactElement {
@@ -319,7 +304,7 @@ export default function HomePage(): ReactElement {
             onClick={() => setTopTab('landing')}
             className={`py-2.5 text-xs font-medium border-b-2 transition-colors ${
               topTab === 'landing'
-                ? 'border-sky-600 text-sky-700'
+                ? 'border-[#D5001C] text-[#D5001C]'
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -330,7 +315,7 @@ export default function HomePage(): ReactElement {
             onClick={() => setTopTab('readme')}
             className={`py-2.5 text-xs font-medium border-b-2 transition-colors ${
               topTab === 'readme'
-                ? 'border-sky-600 text-sky-700'
+                ? 'border-[#D5001C] text-[#D5001C]'
                 : 'border-transparent text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -339,7 +324,7 @@ export default function HomePage(): ReactElement {
         </div>
         <Link
           to="/ai-studio"
-          className="text-xs font-medium text-sky-700 hover:text-sky-800 inline-flex items-center gap-1 py-1.5"
+          className="text-xs font-semibold text-[#D5001C] hover:text-[#B00017] inline-flex items-center gap-1 py-1.5"
         >
           <PlusIcon className="w-3.5 h-3.5" />
           建立 AI 工具
@@ -350,43 +335,36 @@ export default function HomePage(): ReactElement {
         <div className="max-w-4xl mx-auto px-6 py-8">
           <div className="bg-white border border-slate-200/80 rounded-2xl p-6 space-y-5">
             <div>
-              <span className="inline-block text-[11px] font-medium text-sky-700 bg-sky-50 px-2.5 py-1 rounded-full">
-                總管理處 AI Hub 使用指南
-              </span>
-              <h1 className="text-xl font-bold text-slate-900 mt-3">
-                從日常小工具到跨處室治理的統一協作入口
+              <h1 className="text-lg font-bold text-slate-900">
+                平台使用說明
               </h1>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 leading-relaxed">
               <div className="p-4 rounded-xl bg-slate-50 space-y-1.5">
-                <div className="font-semibold text-slate-900">1. 個人捷徑與 KPI</div>
-                <p>點選首頁右上角鉛筆圖示，可自由釘選 6 個最常用工具與 6 張個人關注指標，設定會自動儲存在您的帳號下。</p>
+                <div className="font-semibold text-slate-900">1. 個人捷徑與關注指標</div>
+                <p>點選首頁右上角編輯圖示，可釘選最多 6 個常用工具與 6 張關注指標，設定會自動儲存在您的帳號下。</p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 space-y-1.5">
-                <div className="font-semibold text-slate-900">2. 建立與送審工具</div>
-                <p>透過「建立 AI 工具」即可用自然語言產生互動介面；個人私有工具免審核即用，公開工具須經處室主管核准上架。</p>
+                <div className="font-semibold text-slate-900">2. 建立與分享工具</div>
+                <p>透過「建立 AI 工具」以自然語言產生互動介面，並可設定為「個人私有」、「僅限所屬單位」或「全集團共享」，經審核後即會出現在對應首頁。</p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 space-y-1.5">
-                <div className="font-semibold text-slate-900">3. 知識庫與 90 天覆核</div>
-                <p>已發佈工具可掛載集團知識庫文件作為依據，並納入每 90 天一次的週期覆核機制，確保內容正確與資安合規。</p>
+                <div className="font-semibold text-slate-900">3. 知識庫與定期覆核</div>
+                <p>工具可掛載集團知識庫文件作為回答依據，已發佈之共享工具每 90 天進行一次週期覆核，確保內容正確與資安合規。</p>
               </div>
             </div>
           </div>
         </div>
       ) : (
         <div className="max-w-[1440px] mx-auto px-6 py-5 space-y-6">
-          {/* Ice-Blue Hero Banner with Right-Side 2x3 Shortcuts */}
-          <section className="relative overflow-hidden rounded-2xl border border-sky-100 bg-gradient-to-r from-[#EDF6FC] via-[#F4F9FD] to-[#EAF4FC] px-7 py-6">
-            <div className="pointer-events-none absolute -right-12 -top-12 h-64 w-64 rounded-full bg-sky-200/35 blur-2xl" />
-            <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          {/* Clean Hero Banner with Right-Side 2x3 Shortcuts */}
+          <section className="rounded-2xl border border-slate-200/80 bg-white px-7 py-6">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
               <div className="lg:col-span-6 space-y-3">
-                <span className="inline-block text-[11px] font-medium text-sky-700 bg-white/90 border border-sky-100 px-3 py-1 rounded-full">
-                  總管理處 AI Hub
-                </span>
-                <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+                <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
                   讓每天，從這裡開始。
                 </h1>
-                <p className="text-xs text-slate-600">
+                <p className="text-xs text-slate-500">
                   把常用工具放在手邊，讓每一天的協作更順手。
                 </p>
                 <div className="pt-1 max-w-md relative">
@@ -396,7 +374,7 @@ export default function HomePage(): ReactElement {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="搜尋工具、作者或用途"
-                    className="w-full h-10 pl-10 pr-4 text-xs bg-white border border-slate-200/90 rounded-full shadow-xs focus:outline-none focus:border-sky-400"
+                    className="w-full h-10 pl-10 pr-4 text-xs bg-slate-50/70 border border-slate-200 rounded-full focus:outline-none focus:border-[#D5001C] focus:bg-white"
                   />
                 </div>
               </div>
@@ -409,7 +387,7 @@ export default function HomePage(): ReactElement {
                     type="button"
                     onClick={openFavModal}
                     title="編輯我的捷徑"
-                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-white/70 transition-colors"
+                    className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
                   >
                     <PencilIcon className="w-3.5 h-3.5" />
                   </button>
@@ -423,16 +401,16 @@ export default function HomePage(): ReactElement {
                           key={`empty-fav-${idx}`}
                           type="button"
                           onClick={openFavModal}
-                          className="h-[76px] rounded-xl border border-dashed border-sky-200/90 bg-white/55 hover:bg-white/90 text-slate-400 hover:text-sky-600 flex flex-col items-center justify-center gap-1 text-[11px] transition-colors"
+                          className="h-[76px] rounded-xl border border-dashed border-slate-200 bg-slate-50/60 hover:bg-slate-100/80 text-slate-400 hover:text-slate-700 flex flex-col items-center justify-center gap-1 text-[11px] transition-colors"
                         >
                           <PlusIcon className="w-4 h-4" />
-                          <span>加入 App</span>
+                          <span>加入工具</span>
                         </button>
                       );
                     }
-                    const iconCls = ICON_BG[app.colorTone] || ICON_BG.blue;
+                    const iconCls = ICON_BG[app.colorTone] || ICON_BG.slate;
                     const cardInner = (
-                      <div className="h-[76px] rounded-xl bg-white/90 hover:bg-white border border-white shadow-xs px-3 py-2 flex flex-col items-center justify-center gap-1.5 transition-all hover:shadow-sm">
+                      <div className="h-[76px] rounded-xl bg-slate-50/70 hover:bg-white border border-slate-200/70 px-3 py-2 flex flex-col items-center justify-center gap-1.5 transition-all hover:border-slate-300">
                         <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${iconCls}`}>
                           {renderAppIcon(app.iconKey, 'w-4 h-4')}
                         </div>
@@ -456,12 +434,12 @@ export default function HomePage(): ReactElement {
             </div>
           </section>
 
-          {/* 6-Card Personal KPI Strip */}
+          {/* 6-Card Personal KPI Strip (3-layer clean cards) */}
           <section className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-slate-700">我的觀察數據</h2>
+              <h2 className="text-xs font-semibold text-slate-700">我的關注指標</h2>
               <div className="flex items-center gap-3 text-[11px] text-slate-500">
-                <span>讀取於 {data?.fetchedAt || '--:--:--'}</span>
+                <span>更新於 {data?.fetchedAt || '--:--:--'}</span>
                 <button
                   type="button"
                   onClick={() => void loadPortalData()}
@@ -473,7 +451,7 @@ export default function HomePage(): ReactElement {
                 <button
                   type="button"
                   onClick={openKpiModal}
-                  title="編輯我的 KPI"
+                  title="編輯我的關注指標"
                   className="p-1 rounded hover:bg-slate-200/70 text-slate-500 hover:text-slate-900"
                 >
                   <PencilIcon className="w-3.5 h-3.5" />
@@ -485,130 +463,110 @@ export default function HomePage(): ReactElement {
               {visibleKpis.map((kpi) => (
                 <div
                   key={kpi.id}
-                  className="bg-white rounded-xl border border-slate-200/75 px-4 py-3.5 flex flex-col justify-between min-h-[124px]"
+                  className="bg-white rounded-xl border border-slate-200/75 px-4 py-3.5 flex flex-col justify-between min-h-[108px]"
                 >
                   <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-slate-600 truncate">{kpi.title}</div>
-                    <div className="flex items-baseline gap-1.5 flex-wrap">
+                    <div className="text-[11px] font-medium text-slate-500 truncate">{kpi.title}</div>
+                    <div className="flex items-baseline gap-1.5">
                       <span className={`text-2xl font-bold font-mono ${KPI_NUM_COLOR[kpi.tone] || 'text-slate-900'}`}>
                         {kpi.value}
                       </span>
                       <span className="text-[11px] text-slate-500">{kpi.unit}</span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
-                          KPI_BADGE_COLOR[kpi.tone] || KPI_BADGE_COLOR.slate
-                        }`}
-                      >
-                        {kpi.delta}
-                      </span>
                     </div>
                   </div>
-                  <div className="pt-2 space-y-0.5">
-                    <div className="text-[10px] text-slate-500 truncate">{kpi.subtitle}</div>
-                    <div className="text-[10px] text-slate-400">資料 {kpi.updatedAt}</div>
-                  </div>
+                  <div className="text-[10px] text-slate-400 truncate pt-2">{kpi.subtitle}</div>
                 </div>
               ))}
             </div>
           </section>
 
-          {/* | Apps Grouped Directory */}
+          {/* Tools Directory */}
           <section className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-1 h-4 bg-sky-600 rounded-full inline-block" />
-                <h2 className="text-sm font-bold text-slate-900">Apps</h2>
+              <div className="flex items-baseline gap-2.5">
+                <span className="w-1 h-4 bg-[#D5001C] rounded-full inline-block self-center" />
+                <h2 className="text-sm font-bold text-slate-900">工具總覽</h2>
+                <span className="text-[11px] text-slate-500">共 {filteredApps.length} 項</span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-slate-500 bg-white border border-slate-200 rounded-full px-3 py-1">
-                  共 {filteredApps.length} 項
-                </span>
-                <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    className={`p-1.5 rounded-md ${
-                      viewMode === 'list' ? 'bg-sky-50 text-sky-700' : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                    title="列表檢視"
-                  >
-                    <ListIcon className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('card')}
-                    className={`p-1.5 rounded-md ${
-                      viewMode === 'card' ? 'bg-sky-50 text-sky-700' : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                    title="卡片檢視"
-                  >
-                    <LayoutGridIcon className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('list')}
+                  className={`p-1.5 rounded-md ${
+                    viewMode === 'list' ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                  title="列表檢視"
+                >
+                  <ListIcon className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('card')}
+                  className={`p-1.5 rounded-md ${
+                    viewMode === 'card' ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                  title="卡片檢視"
+                >
+                  <LayoutGridIcon className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
 
-            {/* Filter Pill Bar: 依功能 / Category Pills / 依應用 */}
-            <div className="inline-flex flex-wrap items-center gap-1 bg-white border border-slate-200/80 rounded-xl p-1">
+            {/* Filter Bar (no outer box noise) */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setLayoutMode('byGroup')}
-                className={`text-[11px] px-2.5 py-1 rounded-lg font-medium ${
-                  layoutMode === 'byGroup' ? 'bg-sky-50 text-sky-700' : 'text-slate-500 hover:text-slate-800'
+                className={`text-[11px] px-2.5 py-1 rounded-md font-medium ${
+                  layoutMode === 'byGroup' ? 'bg-slate-200/80 text-slate-900' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                依功能
+                依單位分組
               </button>
-              <span className="text-slate-200 mx-0.5">|</span>
+              <button
+                type="button"
+                onClick={() => setLayoutMode('flat')}
+                className={`text-[11px] px-2.5 py-1 rounded-md font-medium ${
+                  layoutMode === 'flat' ? 'bg-slate-200/80 text-slate-900' : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                全部展開
+              </button>
+              <span className="text-slate-300 mx-1">·</span>
               {categories.map((cat) => (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`text-[11px] px-2.5 py-1 rounded-lg transition-colors ${
+                  className={`text-[11px] px-2.5 py-1 rounded-md transition-colors ${
                     selectedCategory === cat
                       ? 'bg-slate-900 text-white font-medium'
-                      : 'text-slate-600 hover:bg-slate-100'
+                      : 'text-slate-600 hover:bg-slate-200/60'
                   }`}
                 >
                   {cat}
                 </button>
               ))}
-              <span className="text-slate-200 mx-0.5">|</span>
-              <button
-                type="button"
-                onClick={() => setLayoutMode('flat')}
-                className={`text-[11px] px-2.5 py-1 rounded-lg font-medium ${
-                  layoutMode === 'flat' ? 'bg-sky-50 text-sky-700' : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                依應用
-              </button>
             </div>
 
             {filteredApps.length === 0 ? (
               <div className="bg-white border border-slate-200/80 rounded-xl py-10 text-center text-xs text-slate-400">
-                目前篩選條件下尚無對應應用
+                目前篩選條件下尚無對應工具
               </div>
             ) : layoutMode === 'flat' ? (
               <AppCollectionView apps={filteredApps} viewMode={viewMode} />
             ) : (
               <div className="space-y-6">
                 {groupedApps.map((g) => {
-                  const meta = GROUP_META[g.name] || { desc: '', dotColor: 'text-slate-400' };
+                  const meta = GROUP_META[g.name] || { desc: '' };
                   return (
                     <div key={g.name} className="space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <span className={`w-6 h-6 rounded-lg bg-white border border-slate-200/80 flex items-center justify-center ${meta.dotColor}`}>
-                            <PlusIcon className="w-3.5 h-3.5" />
-                          </span>
-                          <div>
-                            <div className="text-xs font-bold text-slate-900">{g.name}</div>
-                            {meta.desc && <div className="text-[11px] text-slate-500">{meta.desc}</div>}
-                          </div>
+                      <div className="flex items-baseline justify-between gap-2 border-b border-slate-200/70 pb-1.5">
+                        <div className="flex items-baseline gap-2.5">
+                          <span className="text-xs font-bold text-slate-900">{g.name}</span>
+                          {meta.desc && <span className="text-[11px] text-slate-500">{meta.desc}</span>}
                         </div>
-                        <span className="text-[11px] text-slate-500 bg-white border border-slate-200/80 rounded-full px-2.5 py-0.5">
+                        <span className="text-[11px] text-slate-400">
                           {g.items.length} 項
                         </span>
                       </div>
@@ -627,7 +585,7 @@ export default function HomePage(): ReactElement {
         type="button"
         onClick={() => setChatOpen((v) => !v)}
         title="總管理處 AI 助理"
-        className="fixed bottom-6 right-6 z-40 w-12 h-12 rounded-full bg-sky-600 hover:bg-sky-700 text-white shadow-lg flex items-center justify-center transition-transform hover:scale-105"
+        className="fixed bottom-6 right-6 z-40 w-12 h-12 rounded-full bg-[#D5001C] hover:bg-[#B00017] text-white shadow-lg flex items-center justify-center transition-transform hover:scale-105"
       >
         <MessageSquareTextIcon className="w-5 h-5" />
       </button>
@@ -669,7 +627,7 @@ export default function HomePage(): ReactElement {
               type="button"
               disabled={chatBusy}
               onClick={() => void handleSendChat()}
-              className="bg-sky-600 hover:bg-sky-700 text-white px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 disabled:opacity-50"
+              className="bg-[#D5001C] hover:bg-[#B00017] text-white px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 disabled:opacity-50"
             >
               <SendIcon className="w-3.5 h-3.5" />
             </button>
@@ -684,7 +642,7 @@ export default function HomePage(): ReactElement {
             <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">編輯我的捷徑 · {draftFavIds.length}/6</h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">最多選擇六個 App，點選下方卡片即可加入首頁捷徑。</p>
+                <p className="text-[11px] text-slate-500 mt-0.5">最多選擇六個工具，點選下方卡片即可加入首頁捷徑。</p>
               </div>
               <button type="button" onClick={() => setFavModalOpen(false)} className="text-slate-400 hover:text-slate-700">
                 <XIcon className="w-4 h-4" />
@@ -802,7 +760,7 @@ export default function HomePage(): ReactElement {
               <button
                 type="button"
                 onClick={() => void saveFavModal()}
-                className="text-xs px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-medium"
+                className="text-xs px-4 py-1.5 rounded-lg bg-[#D5001C] hover:bg-[#B00017] text-white font-medium"
               >
                 儲存
               </button>
@@ -938,7 +896,7 @@ export default function HomePage(): ReactElement {
                 <button
                   type="button"
                   onClick={() => void saveKpiModal()}
-                  className="text-xs px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-medium"
+                  className="text-xs px-4 py-1.5 rounded-lg bg-[#D5001C] hover:bg-[#B00017] text-white font-medium"
                 >
                   儲存
                 </button>
@@ -967,7 +925,7 @@ function AppCollectionView({ apps, viewMode }: { apps: PortalApp[]; viewMode: 'c
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold text-slate-900 truncate">{app.title}</span>
                     {app.visibility === 'bu' && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 shrink-0">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
                         單位限定
                       </span>
                     )}
@@ -997,7 +955,7 @@ function AppCollectionView({ apps, viewMode }: { apps: PortalApp[]; viewMode: 'c
       {apps.map((app) => {
         const iconCls = ICON_BG[app.colorTone] || ICON_BG.blue;
         const card = (
-          <div className="bg-white border border-slate-200/75 hover:border-sky-300 hover:shadow-sm rounded-xl p-3.5 h-full flex flex-col justify-between gap-3 transition-all">
+          <div className="bg-white border border-slate-200/75 hover:border-slate-300 hover:shadow-sm rounded-xl p-3.5 h-full flex flex-col justify-between gap-3 transition-all">
             <div className="flex items-start gap-2.5">
               <div className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center ${iconCls}`}>
                 {renderAppIcon(app.iconKey, 'w-5 h-5')}
@@ -1009,7 +967,7 @@ function AppCollectionView({ apps, viewMode }: { apps: PortalApp[]; viewMode: 'c
             </div>
             <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
               {app.visibility === 'bu' ? (
-                <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 shrink-0">
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
                   單位限定
                 </span>
               ) : (

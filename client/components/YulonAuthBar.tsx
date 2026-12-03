@@ -68,36 +68,11 @@ export function useYulonAuth() {
   };
 }
 
-export function YulonAuthHeaderControls({
-  user,
-}: {
+export function YulonAuthHeaderControls(_props: {
   user: YulonAuthUser | null;
   onLogout?: () => Promise<void>;
 }) {
-  const isEmbedded =
-    typeof window !== 'undefined' &&
-    (window.self !== window.top || new URLSearchParams(window.location.search).get('embed') === '1');
-
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {user && (
-        <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1 text-xs text-slate-700">
-          <span className="font-semibold text-slate-900">{user.bu}</span>
-          <span className="text-slate-300">|</span>
-          <span>{user.display_name}</span>
-          <span className="text-slate-500">（{user.role_label}）</span>
-        </div>
-      )}
-      {!isEmbedded && (
-        <a
-          href="http://localhost:13001"
-          className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-md border border-slate-200 bg-white transition-colors"
-        >
-          返回應用市集
-        </a>
-      )}
-    </div>
-  );
+  return null;
 }
 
 export function YulonLoginGate({
@@ -115,7 +90,7 @@ export function YulonLoginGate({
         <h2 className="text-base font-bold">請先登入企業帳號</h2>
       </div>
       <p className="text-xs text-slate-500">
-        請先登入企業帳號以載入「{pageTitle}」的部門權限與個人工具（若已在主平台登入，請點擊下方按鈕完成本次連線驗證）。
+        登入後即可載入「{pageTitle}」的部門權限與個人工具。
       </p>
       <a
         href="/main/login"
