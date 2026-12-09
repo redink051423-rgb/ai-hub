@@ -1,6 +1,7 @@
 import { defineApiRoutes, type AppApiRouteContribution } from '@nocobase/app-server/router';
 import type { Application } from '@nocobase/app-server/application';
 import { Hono } from 'hono';
+import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -28,6 +29,81 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dbPath = path.resolve(__dirname, '../../storage/database.sqlite');
 const envFilePath = path.resolve(__dirname, '../../.env');
 const parseDocScriptPath = path.resolve(__dirname, '../../scripts/parse_document.py');
+
+const uiSpecFieldSchema = z.object({
+  id: z.string().min(1).max(60).optional(),
+  label: z.string().min(1).max(40),
+  type: z.enum(['text', 'textarea', 'number', 'select', 'checkbox', 'radio', 'range', 'date']).catch('text'),
+  options: z.array(z.string()).optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  default: z.union([z.string(), z.number()]).optional(),
+});
+
+const uiSpecSchema = z.object({
+  suggested_title: z.string().max(60).optional(),
+  suggested_description: z.string().max(200).optional(),
+  suggested_system_prompt: z.string().max(2000).optional(),
+  layout: z.enum(['split', 'calculator', 'dashboard', 'file_analyzer', 'checklist']).catch('split'),
+  accent: z.enum(['blue', 'red', 'emerald', 'indigo']).catch('red'),
+  subtitle: z.string().max(120).optional(),
+  submit_label: z.string().max(40).optional(),
+  output_title: z.string().max(40).optional(),
+  cards: z.array(z.object({ label: z.string(), unit: z.string().optional() })).optional(),
+  checklist_items: z.array(z.object({ id: z.string().optional(), label: z.string(), category: z.string().optional() })).optional(),
+  fields: z.array(uiSpecFieldSchema).optional(),
+});
+
+function sanitizeUiSpec(raw: unknown): z.infer<typeof uiSpecSchema> | null {
+  const parsed = uiSpecSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const cleanFields = (data.fields || []).map((f, idx) => ({
+    ...f,
+    id: (f.id || `field_${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || `field_${idx + 1}`,
+    label: f.label.trim().slice(0, 24),
+  }));
+  return { ...data, fields: cleanFields };
+}
+
+function buildSafeFallbackSpec(
+  mode: 'create' | 'iterate',
+  currentSpec: Record<string, any> | null,
+  uiPrompt: string,
+  instruction: string,
+) {
+  if (mode === 'iterate' && currentSpec) {
+    return currentSpec;
+  }
+  const combined = `${uiPrompt} ${instruction}`;
+  const layout = /上傳|檔案|pdf|xlsx|excel|csv/i.test(combined)
+    ? 'file_analyzer'
+    : /檢核|清單|檢查|合規/.test(combined)
+      ? 'checklist'
+      : /儀表板|試算|滑桿|計算/.test(combined)
+        ? 'dashboard'
+        : 'split';
+  return {
+    layout,
+    accent: 'red',
+    submit_label: '送交 AI 分析',
+    output_title: '分析結果',
+    fields:
+      layout === 'file_analyzer'
+        ? [{ id: 'focus', label: '分析重點或問題', type: 'textarea' }]
+        : [
+            { id: 'subject', label: '主旨或項目名稱', type: 'text' },
+            { id: 'details', label: '詳細內容說明', type: 'textarea' },
+          ],
+    checklist_items:
+      layout === 'checklist'
+        ? [
+            { id: 'c1', label: '確認資料內容完整且未含機敏個資', category: '基本檢核' },
+            { id: 'c2', label: '確認符合單位作業規範', category: '流程檢核' },
+          ]
+        : undefined,
+  };
+}
 
 function getQwenApiKey(): string {
   if (process.env.QWEN_API_KEY && process.env.QWEN_API_KEY.trim()) {
@@ -2891,10 +2967,10 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           cleaned = cleaned.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
           const fb = cleaned.indexOf('{');
           const lb = cleaned.lastIndexOf('}');
-          let spec: any = null;
+          let spec: ReturnType<typeof sanitizeUiSpec> = null;
           if (fb >= 0 && lb > fb) {
             try {
-              spec = JSON.parse(cleaned.slice(fb, lb + 1));
+              spec = sanitizeUiSpec(JSON.parse(cleaned.slice(fb, lb + 1)));
             } catch {
               spec = null;
             }
@@ -2932,67 +3008,53 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
               }),
             );
           } else {
-            const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
-            const fallbackLayout = /上傳|檔案|pdf|xlsx|excel|csv/i.test(uiPrompt + instruction)
-              ? 'file_analyzer'
-              : /檢核|清單|檢查|合規/.test(uiPrompt + instruction)
-                ? 'checklist'
-                : /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction)
-                  ? 'dashboard'
-                  : currentSpec?.layout || 'split';
-            const fallbackSpec =
-              mode === 'iterate' && currentSpec
-                ? { ...currentSpec, layout: fallbackLayout }
-                : { ...fallbackBlueprint, layout: fallbackLayout };
+            const fallbackSpec = buildSafeFallbackSpec(mode, currentSpec, uiPrompt, instruction);
             const compiled = compileMultiLayoutHtml({
               id,
               title,
               businessUnit,
               model: 'qwen3.8-27b',
               systemPrompt,
-              spec: fallbackSpec,
+              spec: fallbackSpec as any,
             });
             controller.enqueue(
               sse({
                 type: 'done',
                 html_code: compiled,
                 ui_spec: fallbackSpec,
+                warning:
+                  mode === 'iterate' && currentSpec
+                    ? '模型回應逾時，已保留您原本的欄位結構；您可再試一次或切換至「編輯欄位與版型」手動微調。'
+                    : '模型連線忙碌，已先建立基礎表單結構，您可直接於右側「編輯欄位與版型」快速調整。',
                 model: 'smart-layout-compiler',
-                layout: fallbackLayout,
+                layout: fallbackSpec.layout || 'split',
                 elapsedSec,
                 chars: compiled.length,
               }),
             );
           }
-        } catch (err: any) {
+        } catch {
           const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-          const fallbackBlueprint = parseUiPromptToBlueprint(title, uiPrompt || instruction);
-          const fallbackLayout = /上傳|檔案|pdf|xlsx|excel|csv/i.test(uiPrompt + instruction)
-            ? 'file_analyzer'
-            : /檢核|清單|檢查|合規/.test(uiPrompt + instruction)
-              ? 'checklist'
-              : /儀表板|試算|滑桿|計算/.test(uiPrompt + instruction)
-                ? 'dashboard'
-                : currentSpec?.layout || 'split';
-          const fallbackSpec =
-            mode === 'iterate' && currentSpec
-              ? { ...currentSpec, layout: fallbackLayout }
-              : { ...fallbackBlueprint, layout: fallbackLayout };
+          const fallbackSpec = buildSafeFallbackSpec(mode, currentSpec, uiPrompt, instruction);
           const compiled = compileMultiLayoutHtml({
             id,
             title,
             businessUnit,
             model: 'qwen3.8-27b',
             systemPrompt,
-            spec: fallbackSpec,
+            spec: fallbackSpec as any,
           });
           controller.enqueue(
             sse({
               type: 'done',
               html_code: compiled,
               ui_spec: fallbackSpec,
+              warning:
+                mode === 'iterate' && currentSpec
+                  ? '模型回應逾時，已保留您原本的欄位結構；您可再試一次或切換至「編輯欄位與版型」手動微調。'
+                  : '模型連線忙碌，已先建立基礎表單結構，您可直接於右側「編輯欄位與版型」快速調整。',
               model: 'smart-layout-compiler',
-              layout: fallbackLayout,
+              layout: fallbackSpec.layout || 'split',
               elapsedSec,
               chars: compiled.length,
             }),
