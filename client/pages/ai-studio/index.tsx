@@ -1063,6 +1063,11 @@ export default function AiStudioPage(): ReactElement {
                         }
                       }
                       onChange={handleSpecChange}
+                      toolId={current.id}
+                      isGroupAdmin={activeUser.role === 'group-admin'}
+                      onBeforeImport={async () => {
+                        await saveToDb(current);
+                      }}
                     />
                   ) : rightTab === 'code' ? (
                     <textarea

@@ -35,6 +35,17 @@ export interface UiSpec {
   cards?: Array<{ label: string; unit?: string }>;
   checklist_items?: ChecklistItem[];
   fields?: SpecField[];
+  record_config?: {
+    list_columns?: string[];
+    enable_status?: boolean;
+    status_options?: string[];
+  };
+  data_source?: {
+    mode: 'records' | 'table';
+    table_name?: string;
+    table_display_name?: string;
+    access_mode?: 'read' | 'read_write';
+  };
 }
 
 export interface ToolRecord {
@@ -115,9 +126,31 @@ export function ToolRuntimeCanvas({
   const [fileStatus, setFileStatus] = useState<string>('');
 
   const [savingRecord, setSavingRecord] = useState<boolean>(false);
+  const [importingTable, setImportingTable] = useState<boolean>(false);
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [recordFilter, setRecordFilter] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<string>('全部');
+  const [recordStatus, setRecordStatus] = useState<string>('待處理');
+  const [boundRows, setBoundRows] = useState<Array<Record<string, any>>>([]);
+  const [boundCols, setBoundCols] = useState<string[]>([]);
+  const [boundAccessMode, setBoundAccessMode] = useState<'read' | 'read_write'>('read');
   const [notice, setNotice] = useState<string>('');
+
+  const isBoundTableMode = spec?.data_source?.mode === 'table' && Boolean(spec?.data_source?.table_name);
+  const enableStatus = Boolean(spec?.record_config?.enable_status);
+  const statusOptions = useMemo(() => {
+    const opts = spec?.record_config?.status_options;
+    return Array.isArray(opts) && opts.length > 0 ? opts : ['待處理', '處理中', '已結案'];
+  }, [spec?.record_config?.status_options]);
+
+  const listFieldDefs = useMemo(() => {
+    const allFields = spec?.fields || [];
+    const chosen = spec?.record_config?.list_columns;
+    if (Array.isArray(chosen) && chosen.length > 0) {
+      return allFields.filter((f) => chosen.includes(f.id));
+    }
+    return allFields.slice(0, 3);
+  }, [spec?.fields, spec?.record_config?.list_columns]);
 
   const [assistInput, setAssistInput] = useState<string>('');
   const [assistBusy, setAssistBusy] = useState<boolean>(false);
@@ -149,17 +182,29 @@ export function ToolRuntimeCanvas({
   const loadRecords = useCallback(async () => {
     if (!isLive || !toolId) return;
     try {
-      const r = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/records`, {
-        credentials: 'include',
-      });
-      if (r.ok) {
-        const j = await r.json();
-        setRecords(Array.isArray(j.data) ? j.data : []);
+      if (isBoundTableMode) {
+        const r = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/bound-table/rows`, {
+          credentials: 'include',
+        });
+        if (r.ok) {
+          const j = await r.json();
+          setBoundRows(Array.isArray(j.data) ? j.data : []);
+          setBoundCols(Array.isArray(j.columns) ? j.columns : []);
+          setBoundAccessMode(j.access_mode === 'read_write' ? 'read_write' : 'read');
+        }
+      } else {
+        const r = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/records`, {
+          credentials: 'include',
+        });
+        if (r.ok) {
+          const j = await r.json();
+          setRecords(Array.isArray(j.data) ? j.data : []);
+        }
       }
     } catch {
       // ignore
     }
-  }, [isLive, toolId]);
+  }, [isLive, toolId, isBoundTableMode]);
 
   useEffect(() => {
     void loadRecords();
@@ -188,14 +233,54 @@ export function ToolRuntimeCanvas({
     }
   };
 
+  const handleImportRecordsFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isLive) return;
+    setImportingTable(true);
+    setNotice('');
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/records/import`, {
+        method: 'POST',
+        credentials: 'include',
+        body: fd,
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || '匯入失敗');
+      await loadRecords();
+      setNotice(`已從「${file.name}」匯入 ${j.imported_count ?? 0} 筆資料。`);
+    } catch (err: any) {
+      setNotice('匯入失敗：' + (err?.message || '請確認檔案格式'));
+    } finally {
+      setImportingTable(false);
+    }
+  };
+
   const handleSaveRecord = async (overrideOutput?: string) => {
     if (!isLive) return;
     setSavingRecord(true);
     setNotice('');
     try {
+      if (isBoundTableMode) {
+        const res = await fetch(`/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/bound-table/rows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ data: formData }),
+        });
+        const j = await res.json();
+        if (!res.ok) throw new Error(j.error || '寫入業務資料表失敗');
+        await loadRecords();
+        setNotice('已寫入核准業務資料表。');
+        return;
+      }
+
       const payload = {
         data: formData,
         ai_output: overrideOutput ?? aiOutput,
+        status: enableStatus ? recordStatus : 'active',
       };
       const url = editingRecordId
         ? `/main/api/ai-hub/artifacts/${encodeURIComponent(toolId)}/records/${encodeURIComponent(editingRecordId)}`
@@ -331,14 +416,22 @@ export function ToolRuntimeCanvas({
 
   const filteredRecords = useMemo(() => {
     const q = recordFilter.trim().toLowerCase();
-    if (!q) return records;
-    return records.filter(
-      (r) =>
+    return records.filter((r) => {
+      const matchStatus = !enableStatus || statusFilter === '全部' || r.status === statusFilter;
+      const matchQ =
+        !q ||
         r.title.toLowerCase().includes(q) ||
         r.owner_name.toLowerCase().includes(q) ||
-        JSON.stringify(r.data).toLowerCase().includes(q),
-    );
-  }, [records, recordFilter]);
+        JSON.stringify(r.data).toLowerCase().includes(q);
+      return matchStatus && matchQ;
+    });
+  }, [records, recordFilter, enableStatus, statusFilter]);
+
+  const filteredBoundRows = useMemo(() => {
+    const q = recordFilter.trim().toLowerCase();
+    if (!q) return boundRows;
+    return boundRows.filter((r) => JSON.stringify(r).toLowerCase().includes(q));
+  }, [boundRows, recordFilter]);
 
   const checklistItems = useMemo(() => {
     if (!spec) return [];
@@ -380,19 +473,36 @@ export function ToolRuntimeCanvas({
                         : 'border-transparent text-slate-500 hover:text-slate-900'
                     }`}
                   >
-                    紀錄列表（{records.length}）
+                    {isBoundTableMode
+                      ? `資料表：${spec.data_source?.table_display_name || spec.data_source?.table_name}（${boundRows.length}）`
+                      : `紀錄列表（${records.length}）`}
                   </button>
                 </div>
-                {records.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleExportCsv}
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900"
-                  >
-                    <DownloadIcon className="w-3.5 h-3.5" />
-                    匯出 CSV
-                  </button>
-                )}
+                <div className="flex items-center gap-3">
+                  {!isBoundTableMode && (
+                    <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 cursor-pointer">
+                      <UploadIcon className="w-3.5 h-3.5" />
+                      {importingTable ? '匯入中...' : '匯入 Excel / CSV'}
+                      <input
+                        type="file"
+                        accept=".xlsx,.xlsm,.csv"
+                        className="hidden"
+                        disabled={importingTable}
+                        onChange={(e) => void handleImportRecordsFile(e)}
+                      />
+                    </label>
+                  )}
+                  {!isBoundTableMode && records.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900"
+                    >
+                      <DownloadIcon className="w-3.5 h-3.5" />
+                      匯出 CSV
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -543,8 +653,25 @@ export function ToolRuntimeCanvas({
                     );
                   })}
 
+                  {enableStatus && !isBoundTableMode && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">處理狀態</label>
+                      <select
+                        value={recordStatus}
+                        onChange={(e) => setRecordStatus(e.target.value)}
+                        className="w-full h-8 text-xs border border-slate-200 rounded-md px-2 bg-white"
+                      >
+                        {statusOptions.map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                    {isLive && (
+                    {isLive && (!isBoundTableMode || boundAccessMode === 'read_write') && (
                       <Button
                         type="button"
                         variant="outline"
@@ -553,7 +680,13 @@ export function ToolRuntimeCanvas({
                         onClick={() => void handleSaveRecord()}
                       >
                         <SaveIcon className="w-3.5 h-3.5 mr-1" />
-                        {savingRecord ? '儲存中...' : editingRecordId ? '更新紀錄' : '儲存紀錄'}
+                        {savingRecord
+                          ? '儲存中...'
+                          : isBoundTableMode
+                            ? '寫入業務資料表'
+                            : editingRecordId
+                              ? '更新紀錄'
+                              : '儲存紀錄'}
                       </Button>
                     )}
                     <Button
@@ -600,47 +733,160 @@ export function ToolRuntimeCanvas({
                   </div>
                 </div>
               </div>
+            ) : isBoundTableMode ? (
+              <div className="bg-white border border-slate-200/80 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Input
+                    value={recordFilter}
+                    onChange={(e) => setRecordFilter(e.target.value)}
+                    placeholder="搜尋業務資料表內容..."
+                    className="h-8 text-xs max-w-sm"
+                  />
+                  <span className="text-[11px] text-slate-500">
+                    權限：{boundAccessMode === 'read_write' ? '可讀寫（受控欄位）' : '唯讀查詢'}
+                  </span>
+                </div>
+                {filteredBoundRows.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">尚無資料列</div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200/70 rounded-lg">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <tr>
+                          {boundCols.map((col) => (
+                            <th key={col} className="px-3 py-2 font-semibold whitespace-nowrap">
+                              {col}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredBoundRows.map((row, idx) => (
+                          <tr key={idx} className="hover:bg-slate-50/70">
+                            {boundCols.map((col) => (
+                              <td key={col} className="px-3 py-2 text-slate-700 max-w-[240px] truncate">
+                                {String(row[col] ?? '')}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="bg-white border border-slate-200/80 rounded-xl p-4 space-y-3">
-                <Input
-                  value={recordFilter}
-                  onChange={(e) => setRecordFilter(e.target.value)}
-                  placeholder="搜尋紀錄內容或建立者..."
-                  className="h-8 text-xs max-w-sm"
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Input
+                    value={recordFilter}
+                    onChange={(e) => setRecordFilter(e.target.value)}
+                    placeholder="搜尋紀錄內容或建立者..."
+                    className="h-8 text-xs max-w-sm"
+                  />
+                  {enableStatus && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {['全部', ...statusOptions].map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setStatusFilter(st)}
+                          className={`text-[11px] px-2.5 py-1 rounded-md ${
+                            statusFilter === st
+                              ? 'bg-slate-900 text-white font-medium'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 {filteredRecords.length === 0 ? (
                   <div className="py-10 text-center text-xs text-slate-400">尚無儲存紀錄</div>
                 ) : (
-                  <div className="divide-y divide-slate-100">
-                    {filteredRecords.map((rec) => (
-                      <div key={rec.id} className="py-3 flex items-start justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingRecordId(rec.id);
-                            setFormData(rec.data || {});
-                            setAiOutput(rec.ai_output || '');
-                            setActiveTab('form');
-                            setNotice(`已載入紀錄：${rec.title}`);
-                          }}
-                          className="text-left min-w-0 flex-1 hover:text-[#D5001C]"
-                        >
-                          <div className="text-xs font-semibold text-slate-900 truncate">{rec.title}</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {rec.owner_name || rec.owner_email} · {rec.business_unit} ·{' '}
-                            {rec.updated_at.slice(0, 16).replace('T', ' ')}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteRecord(rec.id)}
-                          title="刪除紀錄"
-                          className="p-1 text-slate-400 hover:text-[#D5001C]"
-                        >
-                          <Trash2Icon className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                  <div className="overflow-x-auto border border-slate-200/70 rounded-lg">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <tr>
+                          {listFieldDefs.length > 0 ? (
+                            listFieldDefs.map((f) => (
+                              <th key={f.id} className="px-3 py-2 font-semibold whitespace-nowrap">
+                                {f.label}
+                              </th>
+                            ))
+                          ) : (
+                            <th className="px-3 py-2 font-semibold">項目摘要</th>
+                          )}
+                          {enableStatus && <th className="px-3 py-2 font-semibold whitespace-nowrap">狀態</th>}
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">建立者</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">更新時間</th>
+                          <th className="px-3 py-2 w-16" />
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredRecords.map((rec) => (
+                          <tr key={rec.id} className="hover:bg-slate-50/70">
+                            {listFieldDefs.length > 0 ? (
+                              listFieldDefs.map((f) => (
+                                <td key={f.id} className="px-3 py-2 text-slate-800 max-w-[200px] truncate">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingRecordId(rec.id);
+                                      setFormData(rec.data || {});
+                                      setAiOutput(rec.ai_output || '');
+                                      if (rec.status) setRecordStatus(rec.status);
+                                      setActiveTab('form');
+                                      setNotice(`已載入紀錄：${rec.title}`);
+                                    }}
+                                    className="text-left hover:text-[#D5001C] truncate w-full"
+                                  >
+                                    {String(rec.data?.[f.id] ?? '') || '-'}
+                                  </button>
+                                </td>
+                              ))
+                            ) : (
+                              <td className="px-3 py-2 text-slate-800 max-w-[240px] truncate">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingRecordId(rec.id);
+                                    setFormData(rec.data || {});
+                                    setAiOutput(rec.ai_output || '');
+                                    setActiveTab('form');
+                                    setNotice(`已載入紀錄：${rec.title}`);
+                                  }}
+                                  className="text-left font-medium hover:text-[#D5001C] truncate w-full"
+                                >
+                                  {rec.title}
+                                </button>
+                              </td>
+                            )}
+                            {enableStatus && (
+                              <td className="px-3 py-2 text-slate-600 whitespace-nowrap">{rec.status || '待處理'}</td>
+                            )}
+                            <td className="px-3 py-2 text-slate-500 whitespace-nowrap">
+                              {rec.owner_name || rec.owner_email}
+                            </td>
+                            <td className="px-3 py-2 text-slate-400 whitespace-nowrap font-mono text-[11px]">
+                              {rec.updated_at.slice(0, 16).replace('T', ' ')}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRecord(rec.id)}
+                                title="刪除紀錄"
+                                className="p-1 text-slate-400 hover:text-[#D5001C]"
+                              >
+                                <Trash2Icon className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>

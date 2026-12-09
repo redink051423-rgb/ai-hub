@@ -29,6 +29,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dbPath = path.resolve(__dirname, '../../storage/database.sqlite');
 const envFilePath = path.resolve(__dirname, '../../.env');
 const parseDocScriptPath = path.resolve(__dirname, '../../scripts/parse_document.py');
+const parseTableScriptPath = path.resolve(__dirname, '../../scripts/parse_table.py');
 
 const uiSpecFieldSchema = z.object({
   id: z.string().min(1).max(60).optional(),
@@ -1542,6 +1543,32 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       .filter(Boolean)
       .join('\n');
 
+    // Inject bound approved business table rows (if configured & whitelisted)
+    let boundTableContext = '';
+    if (parsedSpec?.data_source?.mode === 'table' && parsedSpec?.data_source?.table_name) {
+      const dbTbl = getDb();
+      try {
+        ensureApprovedTablesRegistry(dbTbl);
+        const tblName = String(parsedSpec.data_source.table_name).trim();
+        const approved = dbTbl.prepare('SELECT * FROM ai_approved_tables WHERE table_name = ?').get(tblName) as any;
+        if (approved && !isBlockedSystemTable(tblName)) {
+          const cols: string[] = JSON.parse(approved.allowed_columns_json || '[]');
+          const safeCols = cols.filter((col) => /^[a-zA-Z0-9_]+$/.test(col));
+          if (safeCols.length > 0) {
+            const selectSql = `SELECT ${safeCols.map((col) => `"${col}"`).join(', ')} FROM "${tblName}" LIMIT 10`;
+            const sampleRows = dbTbl.prepare(selectSql).all();
+            boundTableContext = `\n已連接業務資料表「${approved.display_name || tblName}」（前 ${sampleRows.length} 筆）：\n${JSON.stringify(sampleRows).slice(0, 3000)}`;
+          }
+        }
+      } catch {
+        // ignore if bound table inaccessible
+      } finally {
+        dbTbl.close();
+      }
+    }
+
+    const fullContext = `${contextLines}${boundTableContext}`;
+
     const baseRules = artifact.system_prompt
       ? `${artifact.system_prompt}\n\n`
       : '你是裕隆集團企業助理，請以精確、專業的臺灣繁體中文協助處理當前頁面任務，禁止使用 Emoji。\n\n';
@@ -1560,7 +1587,7 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           reasoning_effort: 'low',
           messages: [
             { role: 'system', content: systemContent },
-            { role: 'user', content: `${contextLines}\n\n使用者任務：${task} /no_think` },
+            { role: 'user', content: `${fullContext}\n\n使用者任務：${task} /no_think` },
           ],
           temperature: 0.2,
           max_tokens: 1200,
@@ -1597,6 +1624,337 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       return c.json({ reply: raw || '已完成分析，目前無額外建議。', suggested_fields: null, kb_used: kbUsed });
     } catch {
       return c.json({ error: '連線至模型服務逾時，請稍後再試。' }, 504);
+    }
+  });
+
+  // =========================================================================
+  // 9c. Mode 1 (Excel/CSV Batch Import) + Mode 2 (Approved Business Tables)
+  // =========================================================================
+  function isBlockedSystemTable(name: string): boolean {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n || !/^[a-z0-9_]+$/.test(n)) return true;
+    const blockedExact = new Set([
+      'user',
+      'account',
+      'session',
+      'verification',
+      'apikey',
+      'ai_hub_users',
+      'ai_approved_tables',
+    ]);
+    if (blockedExact.has(n)) return true;
+    return /^(ag_|role|permission|notification|sqlite_|ai_user_|ai_governance_)/.test(n);
+  }
+
+  function ensureApprovedTablesRegistry(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_approved_tables (
+        table_name TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        allowed_columns_json TEXT NOT NULL DEFAULT '[]',
+        access_mode TEXT NOT NULL DEFAULT 'read',
+        business_unit TEXT NOT NULL DEFAULT '裕隆集團總部',
+        updated_by TEXT DEFAULT '',
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  router.post('/ai-hub/artifacts/:id/records/import', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const formData = await c.req.formData().catch(() => null);
+    const file = formData?.get('file');
+    if (!file || !(file instanceof File)) {
+      return c.json({ error: '請選擇要匯入的 Excel（.xlsx）或 CSV 檔案。' }, 400);
+    }
+
+    const db = getDb();
+    let tmpPath = '';
+    try {
+      ensureToolRecordsTable(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      const ext = path.extname(file.name || '').toLowerCase();
+      if (!['.csv', '.xlsx', '.xlsm'].includes(ext)) {
+        return c.json({ error: '目前僅支援匯入 .xlsx 或 .csv 檔案。' }, 400);
+      }
+
+      const buf = Buffer.from(await file.arrayBuffer());
+      tmpPath = path.join(os.tmpdir(), `yulon-tbl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`);
+      fs.writeFileSync(tmpPath, buf);
+
+      const { stdout } = await execFileAsync('python', [parseTableScriptPath, tmpPath], {
+        timeout: 20000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout || '{}');
+      if (parsed.error) return c.json({ error: parsed.error }, 400);
+
+      const columns: string[] = Array.isArray(parsed.columns) ? parsed.columns : [];
+      const rows: Array<Record<string, string>> = Array.isArray(parsed.rows) ? parsed.rows : [];
+      if (columns.length === 0) return c.json({ error: '檔案第一列未偵測到有效欄位標題。' }, 400);
+
+      const suggestedFields = columns.slice(0, 20).map((colName, idx) => ({
+        id: `col_${idx + 1}`,
+        label: String(colName).trim().slice(0, 24) || `欄位 ${idx + 1}`,
+        type: 'text' as const,
+      }));
+
+      const now = new Date().toISOString();
+      const insertStmt = db.prepare(`
+        INSERT INTO ai_tool_records
+        (id, artifact_id, business_unit, owner_email, owner_name, title, data_json, ai_output, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '', 'active', ?, ?)
+      `);
+
+      db.exec('BEGIN');
+      let importedCount = 0;
+      try {
+        for (const r of rows) {
+          const dataObj: Record<string, string> = {};
+          suggestedFields.forEach((f, idx) => {
+            const rawCol = columns[idx];
+            dataObj[f.id] = String(r[rawCol] ?? '');
+          });
+          const title = (dataObj[suggestedFields[0]?.id] || `匯入資料 ${importedCount + 1}`).slice(0, 80);
+          const recId = `rec-${Date.now()}-${importedCount}-${Math.random().toString(36).slice(2, 5)}`;
+          insertStmt.run(recId, id, user.bu, user.email, user.display_name, title, JSON.stringify(dataObj), now, now);
+          importedCount++;
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      return c.json({
+        imported_count: importedCount,
+        columns,
+        suggested_fields: suggestedFields,
+      });
+    } catch (e: any) {
+      return c.json({ error: e?.message || '表格匯入失敗，請確認檔案格式。' }, 500);
+    } finally {
+      if (tmpPath && fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+      db.close();
+    }
+  });
+
+  router.get('/ai-hub/data-tables', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const db = getDb();
+    try {
+      ensureApprovedTablesRegistry(db);
+      const approvedRows = db
+        .prepare('SELECT * FROM ai_approved_tables ORDER BY updated_at DESC')
+        .all() as any[];
+
+      const approved = approvedRows
+        .filter((r) => user.role === 'group-admin' || r.business_unit === '裕隆集團總部' || r.business_unit === user.bu)
+        .map((r) => ({
+          table_name: r.table_name,
+          display_name: r.display_name,
+          description: r.description,
+          allowed_columns: JSON.parse(r.allowed_columns_json || '[]'),
+          access_mode: r.access_mode === 'read_write' ? 'read_write' : 'read',
+          business_unit: r.business_unit,
+          updated_at: r.updated_at,
+        }));
+
+      let candidate_tables: Array<{ table_name: string; columns: string[] }> = [];
+      if (user.role === 'group-admin') {
+        const allTables = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+          .all() as Array<{ name: string }>;
+        candidate_tables = allTables
+          .map((t) => t.name)
+          .filter((name) => !isBlockedSystemTable(name))
+          .map((name) => {
+            const cols = (db.prepare(`PRAGMA table_info("${name}")`).all() as Array<{ name: string }>).map(
+              (col) => col.name,
+            );
+            return { table_name: name, columns: cols };
+          });
+      }
+
+      return c.json({ data: approved, candidate_tables });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/data-tables', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可設定核准業務資料表白名單。' }, 403);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const tableName = String(body.table_name || '').trim();
+    if (isBlockedSystemTable(tableName)) {
+      return c.json({ error: '基於資安規範，系統核心資料表不可加入開放白名單。' }, 403);
+    }
+
+    const db = getDb();
+    try {
+      ensureApprovedTablesRegistry(db);
+      const exists = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?")
+        .get(tableName) as { name?: string } | undefined;
+      if (!exists) return c.json({ error: `找不到資料表：${tableName}` }, 404);
+
+      const realCols = new Set(
+        (db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>).map((col) => col.name),
+      );
+      const requestedCols: string[] = Array.isArray(body.allowed_columns)
+        ? body.allowed_columns.map(String).filter((col: string) => realCols.has(col))
+        : [];
+      if (requestedCols.length === 0) {
+        return c.json({ error: '請至少選擇一個有效的開放欄位。' }, 400);
+      }
+
+      const displayName = String(body.display_name || tableName).trim().slice(0, 60);
+      const description = String(body.description || '').trim().slice(0, 200);
+      const accessMode = body.access_mode === 'read_write' ? 'read_write' : 'read';
+      const businessUnit = String(body.business_unit || '裕隆集團總部').trim();
+      const now = new Date().toISOString();
+
+      db.prepare(`
+        INSERT OR REPLACE INTO ai_approved_tables
+        (table_name, display_name, description, allowed_columns_json, access_mode, business_unit, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        tableName,
+        displayName,
+        description,
+        JSON.stringify(requestedCols),
+        accessMode,
+        businessUnit,
+        user.email,
+        now,
+      );
+
+      return c.json({ success: true, table_name: tableName });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.delete('/ai-hub/data-tables/:tableName', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可移除白名單。' }, 403);
+    }
+    const tableName = c.req.param('tableName');
+    const db = getDb();
+    try {
+      ensureApprovedTablesRegistry(db);
+      db.prepare('DELETE FROM ai_approved_tables WHERE table_name = ?').run(tableName);
+      return c.json({ success: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.get('/ai-hub/artifacts/:id/bound-table/rows', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureApprovedTablesRegistry(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      let spec: any = null;
+      try {
+        spec = JSON.parse(access.artifact.ui_spec_json || '{}');
+      } catch {
+        spec = {};
+      }
+      const tblName = String(spec?.data_source?.table_name || '').trim();
+      if (!tblName || isBlockedSystemTable(tblName)) {
+        return c.json({ data: [], columns: [], access_mode: 'read' });
+      }
+      const approved = db.prepare('SELECT * FROM ai_approved_tables WHERE table_name = ?').get(tblName) as any;
+      if (!approved) {
+        return c.json({ error: '綁定的業務資料表尚未經管理員核准開放。' }, 403);
+      }
+      const cols: string[] = JSON.parse(approved.allowed_columns_json || '[]').filter((col: string) =>
+        /^[a-zA-Z0-9_]+$/.test(col),
+      );
+      if (cols.length === 0) return c.json({ data: [], columns: [], access_mode: approved.access_mode });
+
+      const rows = db.prepare(`SELECT ${cols.map((col) => `"${col}"`).join(', ')} FROM "${tblName}" LIMIT 100`).all();
+      return c.json({
+        data: rows,
+        columns: cols,
+        display_name: approved.display_name,
+        access_mode: approved.access_mode === 'read_write' ? 'read_write' : 'read',
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/artifacts/:id/bound-table/rows', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    const id = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const db = getDb();
+    try {
+      ensureApprovedTablesRegistry(db);
+      const access = assertArtifactAccess(db, id, user);
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+
+      let spec: any = null;
+      try {
+        spec = JSON.parse(access.artifact.ui_spec_json || '{}');
+      } catch {
+        spec = {};
+      }
+      const tblName = String(spec?.data_source?.table_name || '').trim();
+      if (!tblName || isBlockedSystemTable(tblName)) {
+        return c.json({ error: '未綁定有效的核准業務資料表。' }, 400);
+      }
+      const approved = db.prepare('SELECT * FROM ai_approved_tables WHERE table_name = ?').get(tblName) as any;
+      if (!approved || approved.access_mode !== 'read_write') {
+        return c.json({ error: '此業務資料表目前僅開放唯讀查詢，不允許寫入。' }, 403);
+      }
+
+      const allowedCols: string[] = JSON.parse(approved.allowed_columns_json || '[]').filter((col: string) =>
+        /^[a-zA-Z0-9_]+$/.test(col),
+      );
+      const inputData = body.data && typeof body.data === 'object' ? body.data : {};
+      const insertCols = allowedCols.filter((col) => inputData[col] !== undefined && col !== 'id');
+      if (insertCols.length === 0) {
+        return c.json({ error: '沒有可寫入的核准欄位資料。' }, 400);
+      }
+
+      const placeholders = insertCols.map(() => '?').join(', ');
+      const values = insertCols.map((col) => String(inputData[col] ?? ''));
+      db.prepare(
+        `INSERT INTO "${tblName}" (${insertCols.map((col) => `"${col}"`).join(', ')}) VALUES (${placeholders})`,
+      ).run(...values);
+
+      return c.json({ success: true }, 201);
+    } catch (e: any) {
+      return c.json({ error: '寫入資料表失敗：' + (e?.message || '欄位約束不符') }, 400);
+    } finally {
+      db.close();
     }
   });
 
