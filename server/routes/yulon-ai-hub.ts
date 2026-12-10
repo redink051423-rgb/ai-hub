@@ -2169,6 +2169,12 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
     if (!sigHeader || !timestamp) {
       return c.json({ error: '缺少 Webhook 簽章或時間戳標頭' }, 401);
     }
+    // Anti-replay: reject requests whose timestamp is outside a 5-minute window
+    const tsSeconds = Number(timestamp);
+    const skewSeconds = Math.abs(Math.floor(Date.now() / 1000) - tsSeconds);
+    if (!Number.isFinite(tsSeconds) || skewSeconds > 300) {
+      return c.json({ error: 'Webhook 時間戳已過期或無效（容許誤差 5 分鐘），請重新簽署送出。' }, 401);
+    }
 
     const db = getDb();
     try {

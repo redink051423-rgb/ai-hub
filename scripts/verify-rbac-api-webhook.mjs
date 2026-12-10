@@ -328,6 +328,38 @@ async function run() {
       `status=${dupInRes.status}, duplicate=${dupJson?.duplicate}`,
     );
 
+    // Anti-replay: validly signed but stale timestamp (10 minutes old) must be rejected
+    const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+    const staleRaw = JSON.stringify({ event: 'erp.sync', title: '過期重放測試', data: { case_no: 'REPLAY-1' } });
+    const staleSig = crypto.createHmac('sha256', whSecret).update(`${staleTs}.${staleRaw}`).digest('hex');
+    const staleRes = await fetch(`${BASE}/main/api/ai-hub/webhooks/inbound/${testArtifactId}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Yulon-Webhook-Id': testWebhookId,
+        'X-Yulon-Timestamp': staleTs,
+        'X-Yulon-Delivery-Id': `in-stale-${Date.now()}`,
+        'X-Yulon-Signature': `sha256=${staleSig}`,
+      },
+      body: staleRaw,
+    });
+    assertCase(
+      'Webhook Inbound: stale timestamp replay rejected (401)',
+      staleRes.status === 401,
+      `status=${staleRes.status}`,
+    );
+
+    // API Key revocation: revoked key must stop working immediately
+    const revKeyId = revKeyCreate.json?.data?.key?.id;
+    const preRevoke = await api(`/main/api/ai-hub/artifacts/${testArtifactId}/records`, { apiKey: revApiKey });
+    assertCase('API: key works before revocation (200)', preRevoke.status === 200, `status=${preRevoke.status}`);
+
+    const revokeRes = await api(`/main/api/apiKeys/${revKeyId}`, { method: 'DELETE', cookie: revCookie });
+    assertCase('API: owner revokes key via session (204)', revokeRes.status === 204, `status=${revokeRes.status}`);
+
+    const postRevoke = await api(`/main/api/ai-hub/artifacts/${testArtifactId}/records`, { apiKey: revApiKey });
+    assertCase('API: revoked key rejected immediately (401)', postRevoke.status === 401, `status=${postRevoke.status}`);
+
     console.log(`\n=== ALL ${results.length} VERIFICATION CASES PASSED ===`);
   } catch (err) {
     console.error('Verification error:', err);
