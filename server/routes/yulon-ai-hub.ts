@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
@@ -1106,6 +1107,12 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
         `待審核工具：${existing.title}（${existing.business_unit}）`,
         `${user.display_name}（${user.email}）已提交 AI 工具「${existing.title}」申請上架市集，已通過個資與金鑰初檢，請前往 AI 工具建置中心審核。`,
       );
+      void dispatchOutboundWebhooks('artifact.submitted', {
+        artifact_id: id,
+        title: existing.title,
+        business_unit: existing.business_unit,
+        submitted_by: user.email,
+      });
       return c.json({ data: updated, notification: notify });
     } finally {
       db.close();
@@ -1158,6 +1165,13 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
           ? `您的 AI 工具「${existing.title}」已由 ${user.display_name} 核准上架至應用市集，90 天覆核到期日為 ${updated?.expires_at || ''}。`
           : `您的 AI 工具「${existing.title}」已由 ${user.display_name} 退回修訂。審核備註：${note || '請依規範調整提示詞或介面後重新提交。'}`,
       );
+      void dispatchOutboundWebhooks(decision === 'approve' ? 'artifact.approved' : 'artifact.rejected', {
+        artifact_id: id,
+        title: existing.title,
+        business_unit: existing.business_unit,
+        reviewer: user.email,
+        decision,
+      });
       return c.json({
         data: updated,
         notification: notify,
@@ -1387,6 +1401,14 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       `).run(recId, id, user.bu, user.email, user.display_name, title, dataJson, aiOutput, status, now, now);
 
       const saved = db.prepare('SELECT * FROM ai_tool_records WHERE id = ?').get(recId) as any;
+      void dispatchOutboundWebhooks('record.created', {
+        artifact_id: id,
+        record_id: recId,
+        business_unit: user.bu,
+        owner_email: user.email,
+        title,
+        data: dataObj,
+      });
       return c.json({ data: { ...saved, data: dataObj } }, 201);
     } finally {
       db.close();
@@ -1953,6 +1975,255 @@ export const yulonAiHubRoutes: AppApiRouteContribution<Application> = defineApiR
       return c.json({ success: true }, 201);
     } catch (e: any) {
       return c.json({ error: '寫入資料表失敗：' + (e?.message || '欄位約束不符') }, 400);
+    } finally {
+      db.close();
+    }
+  });
+
+  // =========================================================================
+  // 9d. Bidirectional Webhooks (HMAC-SHA256 Signed Outbound + Idempotent Inbound)
+  // =========================================================================
+  function ensureWebhookTables(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ai_webhooks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        events_json TEXT NOT NULL DEFAULT '["*"]',
+        enabled INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS ai_webhook_deliveries (
+        id TEXT PRIMARY KEY,
+        direction TEXT NOT NULL,
+        webhook_id TEXT DEFAULT '',
+        delivery_id TEXT DEFAULT '',
+        event_type TEXT NOT NULL,
+        status_code INTEGER DEFAULT 0,
+        payload_json TEXT DEFAULT '',
+        response_text TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  function signWebhookPayload(secret: string, timestamp: string, rawBody: string): string {
+    return crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
+  }
+
+  async function dispatchOutboundWebhooks(eventType: string, payload: Record<string, any>): Promise<void> {
+    try {
+      const db = getDb();
+      let targets: any[] = [];
+      try {
+        ensureWebhookTables(db);
+        targets = db.prepare("SELECT * FROM ai_webhooks WHERE enabled = 1 AND target_url != ''").all() as any[];
+      } finally {
+        db.close();
+      }
+
+    for (const wh of targets) {
+      let subscribed: string[] = ['*'];
+      try {
+        subscribed = JSON.parse(wh.events_json || '["*"]');
+      } catch {
+        subscribed = ['*'];
+      }
+      if (!subscribed.includes('*') && !subscribed.includes(eventType)) continue;
+
+      const deliveryId = `del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const rawBody = JSON.stringify({ event: eventType, delivery_id: deliveryId, timestamp, data: payload });
+      const signature = signWebhookPayload(wh.secret, timestamp, rawBody);
+
+      let statusCode = 0;
+      let respText = '';
+      try {
+        const res = await fetch(wh.target_url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Yulon-Event': eventType,
+            'X-Yulon-Timestamp': timestamp,
+            'X-Yulon-Delivery-Id': deliveryId,
+            'X-Yulon-Signature': `sha256=${signature}`,
+          },
+          body: rawBody,
+          signal: AbortSignal.timeout(8000),
+        });
+        statusCode = res.status;
+        respText = (await res.text().catch(() => '')).slice(0, 500);
+      } catch (err: any) {
+        statusCode = 0;
+        respText = String(err?.message || 'fetch error').slice(0, 500);
+      }
+
+      const dbLog = getDb();
+      try {
+        ensureWebhookTables(dbLog);
+        dbLog
+          .prepare(
+            `INSERT INTO ai_webhook_deliveries (id, direction, webhook_id, delivery_id, event_type, status_code, payload_json, response_text, created_at)
+             VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(deliveryId, wh.id, deliveryId, eventType, statusCode, rawBody.slice(0, 4000), respText, new Date().toISOString());
+      } finally {
+        dbLog.close();
+      }
+    }
+    } catch {
+      // never crash main request on background webhook dispatch
+    }
+  }
+
+  router.get('/ai-hub/webhooks', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可檢視 Webhook 設定。' }, 403);
+    }
+    const db = getDb();
+    try {
+      ensureWebhookTables(db);
+      const rows = db.prepare('SELECT id, name, target_url, events_json, enabled, created_at, updated_at FROM ai_webhooks ORDER BY updated_at DESC').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/webhooks', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可設定 Webhook。' }, 403);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `wh-${Date.now()}`;
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : '未命名 Webhook';
+    const targetUrl = typeof body.target_url === 'string' ? body.target_url.trim() : '';
+    const secret =
+      typeof body.secret === 'string' && body.secret.trim()
+        ? body.secret.trim()
+        : crypto.randomBytes(16).toString('hex');
+    const events = Array.isArray(body.events) && body.events.length > 0 ? body.events.map(String) : ['*'];
+    const enabled = body.enabled === false ? 0 : 1;
+    const now = new Date().toISOString();
+
+    const db = getDb();
+    try {
+      ensureWebhookTables(db);
+      db.prepare(`
+        INSERT OR REPLACE INTO ai_webhooks (id, name, target_url, secret, events_json, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, name, targetUrl, secret, JSON.stringify(events), enabled, now, now);
+      return c.json({ data: { id, name, target_url: targetUrl, secret, events, enabled } }, 201);
+    } finally {
+      db.close();
+    }
+  });
+
+  router.delete('/ai-hub/webhooks/:id', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可刪除 Webhook。' }, 403);
+    }
+    const id = c.req.param('id');
+    const db = getDb();
+    try {
+      ensureWebhookTables(db);
+      db.prepare('DELETE FROM ai_webhooks WHERE id = ?').run(id);
+      return c.json({ success: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.get('/ai-hub/webhooks/deliveries', async (c) => {
+    const { user, unauthResp } = await requireAuth(c);
+    if (!user) return unauthResp!;
+    if (user.role !== 'group-admin') {
+      return c.json({ error: '權限不足：僅集團總部管理員可檢視派送紀錄。' }, 403);
+    }
+    const db = getDb();
+    try {
+      ensureWebhookTables(db);
+      const rows = db.prepare('SELECT * FROM ai_webhook_deliveries ORDER BY created_at DESC LIMIT 50').all();
+      return c.json({ data: rows });
+    } finally {
+      db.close();
+    }
+  });
+
+  router.post('/ai-hub/webhooks/inbound/:artifactId', async (c) => {
+    const artifactId = c.req.param('artifactId');
+    const rawBody = await c.req.text();
+    const webhookId = c.req.header('x-yulon-webhook-id') || '';
+    const timestamp = c.req.header('x-yulon-timestamp') || '';
+    const deliveryId = c.req.header('x-yulon-delivery-id') || `in-${Date.now()}`;
+    const sigHeader = (c.req.header('x-yulon-signature') || '').replace(/^sha256=/i, '').trim();
+
+    if (!sigHeader || !timestamp) {
+      return c.json({ error: '缺少 Webhook 簽章或時間戳標頭' }, 401);
+    }
+
+    const db = getDb();
+    try {
+      ensureArtifactsTable(db);
+      ensureToolRecordsTable(db);
+      ensureWebhookTables(db);
+
+      const artifact = db.prepare('SELECT id, business_unit FROM ai_web_artifacts WHERE id = ?').get(artifactId) as any;
+      if (!artifact) return c.json({ error: '找不到指定的目標工具' }, 404);
+
+      const wh = webhookId
+        ? (db.prepare('SELECT * FROM ai_webhooks WHERE id = ? AND enabled = 1').get(webhookId) as any)
+        : (db.prepare('SELECT * FROM ai_webhooks WHERE enabled = 1 LIMIT 1').get() as any);
+      if (!wh || !wh.secret) {
+        return c.json({ error: '無效或未啟用的 Webhook 設定' }, 401);
+      }
+
+      const expectedHex = signWebhookPayload(wh.secret, timestamp, rawBody);
+      const sigBuf = Buffer.from(sigHeader, 'utf8');
+      const expBuf = Buffer.from(expectedHex, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        return c.json({ error: 'Webhook HMAC-SHA256 簽章驗證失敗' }, 401);
+      }
+
+      const dup = db
+        .prepare("SELECT id FROM ai_webhook_deliveries WHERE direction = 'inbound' AND delivery_id = ?")
+        .get(deliveryId);
+      if (dup) {
+        return c.json({ duplicate: true, delivery_id: deliveryId }, 200);
+      }
+
+      let bodyObj: Record<string, any> = {};
+      try {
+        bodyObj = JSON.parse(rawBody || '{}');
+      } catch {
+        return c.json({ error: 'Payload 必須為合法 JSON' }, 400);
+      }
+
+      const now = new Date().toISOString();
+      const recId = `rec-wh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const dataObj = bodyObj.data && typeof bodyObj.data === 'object' ? bodyObj.data : bodyObj;
+      const title = String(bodyObj.title || dataObj.title || dataObj.subject || '外部系統推入紀錄').slice(0, 80);
+
+      db.prepare(`
+        INSERT INTO ai_tool_records
+        (id, artifact_id, business_unit, owner_email, owner_name, title, data_json, ai_output, status, created_at, updated_at)
+        VALUES (?, ?, ?, 'webhook@system', '外部系統 Webhook', ?, ?, '', 'active', ?, ?)
+      `).run(recId, artifactId, artifact.business_unit, title, JSON.stringify(dataObj), now, now);
+
+      db.prepare(`
+        INSERT INTO ai_webhook_deliveries (id, direction, webhook_id, delivery_id, event_type, status_code, payload_json, response_text, created_at)
+        VALUES (?, 'inbound', ?, ?, ?, 201, ?, 'ok', ?)
+      `).run(`del-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, wh.id, deliveryId, String(bodyObj.event || 'inbound.record'), rawBody.slice(0, 4000), now);
+
+      return c.json({ success: true, record_id: recId, delivery_id: deliveryId }, 201);
     } finally {
       db.close();
     }

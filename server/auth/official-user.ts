@@ -95,12 +95,27 @@ export async function resolveOfficialSessionUser(
 ): Promise<OfficialHubUser | null> {
   try {
     const authService = app.container.resolve(authenticationToken);
+    const apiKeyHeader = c.req.raw.headers.get('x-api-key')?.trim();
     const session =
       (c as Context<AuthEnv>).get('auth') ??
-      (await authService.getSession(c.req.raw.headers, {
-        disableRefresh: true,
-        disableCookieCache: true,
-      }));
+      (apiKeyHeader
+        ? await authService.getSession(c.req.raw.headers)
+        : await authService.getSession(c.req.raw.headers, {
+            disableRefresh: true,
+            disableCookieCache: true,
+          }));
+    if (!session?.user?.id && apiKeyHeader) {
+      const apiObj = (authService as any).auth?.api ?? (authService as any).api;
+      if (typeof apiObj?.verifyApiKey === 'function') {
+        const verified = await apiObj.verifyApiKey({ body: { key: apiKeyHeader } }).catch(() => null);
+        const refId = verified?.key?.referenceId || verified?.key?.userId;
+        if (verified?.valid && refId) {
+          const resolved = resolveUserById(db, String(refId));
+          if (resolved) return { ...resolved, auth_method: 'api-key' };
+        }
+      }
+      return null;
+    }
     if (!session?.user?.id) return null;
     const u = session.user;
     const role = resolveRoleFromDb(db, String(u.id), String(u.email || ''));
